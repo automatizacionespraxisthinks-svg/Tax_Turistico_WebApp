@@ -191,16 +191,6 @@ export function canTransition(from: RideStatus, to: RideStatus, actor?: Transiti
   return transitionsFrom(from, actor).some((t) => t.to === to);
 }
 
-/** Orden de progreso para animar avances y retrocesos del ciclo de vida. */
-export const RIDE_PROGRESS_ORDER: RideStatus[] = [
-  'PENDING',
-  'NOTIFIED',
-  'ASSIGNED',
-  'DRIVER_ARRIVED',
-  'IN_PROGRESS',
-  'COMPLETED',
-];
-
 export const VEHICLE_TYPES = ['sedan', 'hatchback', 'camioneta', 'van'] as const;
 export type VehicleType = (typeof VEHICLE_TYPES)[number];
 

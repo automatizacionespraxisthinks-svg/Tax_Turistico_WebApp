@@ -1,4 +1,4 @@
-import { relations, sql } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 import type { MedioDePago, Servicio, WaveLogEntry } from '@tax/shared';
 import {
   boolean,
@@ -385,21 +385,3 @@ export const ridePhotos = pgTable('ride_photos', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
-export const ridesRelations = relations(rides, ({ one, many }) => ({
-  customer: one(customers, { fields: [rides.customerId], references: [customers.id] }),
-  driver: one(drivers, { fields: [rides.driverId], references: [drivers.id] }),
-  vehicle: one(vehicles, { fields: [rides.vehicleId], references: [vehicles.id] }),
-  zone: one(zones, { fields: [rides.zoneId], references: [zones.id] }),
-  history: many(rideStatusHistory),
-  offers: many(rideOffers),
-  addressEdits: many(rideAddressEdits),
-}));
-
-export const rideOffersRelations = relations(rideOffers, ({ one }) => ({
-  ride: one(rides, { fields: [rideOffers.rideId], references: [rides.id] }),
-  driver: one(drivers, { fields: [rideOffers.driverId], references: [drivers.id] }),
-}));
-
-export const rideStatusHistoryRelations = relations(rideStatusHistory, ({ one }) => ({
-  ride: one(rides, { fields: [rideStatusHistory.rideId], references: [rides.id] }),
-}));

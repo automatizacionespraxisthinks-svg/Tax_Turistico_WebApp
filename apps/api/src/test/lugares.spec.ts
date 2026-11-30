@@ -5,7 +5,6 @@ import {
   nuevoLugarSchema,
   normalizarParaBuscar,
   poligonoCircular,
-  poligonosSeTocan,
   tieneNomenclatura,
   zonaMasCercana,
   zonasEncimadas,
@@ -131,15 +130,6 @@ describe('zonas circulares', () => {
     expect(centro.coordinates[0]![64]).toEqual(centro.coordinates[0]![0]);
   });
 
-  it('detecta cuándo dos zonas se montan', () => {
-    const puntos = (lat: number, lng: number, r: number) =>
-      poligonoCircular(lat, lng, r).coordinates[0]!.map(([x, y]) => ({ lat: y, lng: x }));
-    const centro = puntos(5.7803, -73.1142, 1.3);
-    expect(poligonosSeTocan(centro, puntos(5.7803, -73.1, 1))).toBe(true);
-    // Lago Sochagota, a 3,2 km: no se tocan.
-    expect(poligonosSeTocan(centro, puntos(5.756, -73.13, 1.2))).toBe(false);
-  });
-
   describe('zonas por barrio (26/11/2026)', () => {
     const puntos = (lat: number, lng: number, r: number) =>
       poligonoCircular(lat, lng, r).coordinates[0]!.map(([x, y]) => ({ lat: y, lng: x }));
@@ -149,7 +139,6 @@ describe('zonas circulares', () => {
     const zonas = [centro, laguito];
 
     it('dos barrios vecinos se admiten; una zona encima de otra, no', () => {
-      expect(poligonosSeTocan(centro.polygon, laguito.polygon)).toBe(true);
       expect(zonasEncimadas(centro.polygon, laguito.polygon)).toBe(false);
       // Centro a 100 m del de «centro»: es la misma zona dos veces.
       expect(zonasEncimadas(centro.polygon, puntos(5.7812, -73.1142, 0.4))).toBe(true);

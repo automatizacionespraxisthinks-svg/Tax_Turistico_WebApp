@@ -109,15 +109,6 @@ export function centroYRadioDe(poligono: Point[]): { center: Point; radiusKm: nu
 }
 
 /**
- * Si dos polígonos se tocan: algún vértice de uno cae dentro del otro. Con
- * zonas circulares de 64 lados basta para no dejar crear una zona encima de
- * otra, que haría ambiguo en cuál cae un punto.
- */
-export function poligonosSeTocan(a: Point[], b: Point[]): boolean {
-  return a.some((p) => pointInPolygon(p, b)) || b.some((p) => pointInPolygon(p, a));
-}
-
-/**
  * Si una zona queda puesta encima de otra: el centro de una cae dentro de la
  * otra.
  *

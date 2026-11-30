@@ -1,5 +1,5 @@
 import type { Capacidad } from '@tax/shared';
-import { relations, sql } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 import {
   boolean,
   date,
@@ -350,12 +350,3 @@ export const driverDevices = pgTable(
   ],
 );
 
-export const driversRelations = relations(drivers, ({ many }) => ({
-  shifts: many(driverShifts),
-  devices: many(driverDevices),
-}));
-
-export const driverShiftsRelations = relations(driverShifts, ({ one }) => ({
-  driver: one(drivers, { fields: [driverShifts.driverId], references: [drivers.id] }),
-  vehicle: one(vehicles, { fields: [driverShifts.vehicleId], references: [vehicles.id] }),
-}));

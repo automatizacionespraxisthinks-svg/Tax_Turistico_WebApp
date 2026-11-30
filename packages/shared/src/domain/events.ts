@@ -21,8 +21,6 @@ export const OUTBOX_EVENT_TYPES = [
 
 export type OutboxEventType = (typeof OUTBOX_EVENT_TYPES)[number];
 
-export type OutboxStatus = 'pending' | 'delivering' | 'delivered' | 'dead';
-
 /** Backoff exponencial 1 s → 15 min, 10 intentos (§7.1). */
 export function nextBackoffSeconds(attempt: number): number {
   return Math.min(900, 2 ** Math.max(0, attempt - 1));

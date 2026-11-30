@@ -225,12 +225,6 @@ export class AdminFleetController {
     return { cedula: await this.admin.cedulaDe(driverId) };
   }
 
-  /** Si tiene turno abierto: la oficina lo mira antes de desactivarlo. */
-  @Get(':driverId/shift')
-  async shift(@Param('driverId', ParseUUIDPipe) driverId: string) {
-    return { open: await this.admin.hasOpenShift(driverId) };
-  }
-
   @Get(':driverId/devices')
   @RequierePermiso('conductores.gestionar')
   async devices(@Param('driverId', ParseUUIDPipe) driverId: string) {
