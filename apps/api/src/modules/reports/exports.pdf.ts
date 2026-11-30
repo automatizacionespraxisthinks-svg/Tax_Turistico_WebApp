@@ -199,8 +199,8 @@ export function generarPdf(
   doc.font('Helvetica').fontSize(9).fillColor(SECUNDARIA)
     .text(
       periodo.dias
-        ? `Periodo: ${periodo.texto}, días completos en hora de Paipa.`
-        : `Del ${formatoFechaHora(periodo.desde)} al ${formatoFechaHora(periodo.hasta)}, hora de Paipa.`,
+        ? `Periodo: ${periodo.texto}, días completos en hora de Colombia.`
+        : `Del ${formatoFechaHora(periodo.desde)} al ${formatoFechaHora(periodo.hasta)}, hora de Colombia.`,
     )
     .text(`Filtros: ${opciones.filtros ?? 'ninguno, toda la operación'}.`)
     .text(`Generado por ${opciones.pedidoPor}.`);
@@ -247,7 +247,7 @@ export function generarPdf(
   ]);
 
   /* -------------------------------------------------------- secciones --- */
-  tituloDeSeccion(doc, 'Carreras por hora', 'Hora de creación, en hora de Paipa.');
+  tituloDeSeccion(doc, 'Carreras por hora', 'Hora de creación, en hora de Colombia.');
   barrasPorHora(doc, r.porHora);
 
   tituloDeSeccion(doc, 'Demanda por zona');

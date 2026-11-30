@@ -55,10 +55,23 @@ export function resolveColor(value: string, fallback: string): string {
 }
 
 /** Lee un token del sistema de diseño y lo deja listo para MapLibre. */
+/*
+ * Los colores ya resueltos (27/11/2026). Resolver uno cuesta leer el estilo
+ * calculado de la página y rasterizar un píxel, y el mapa lo pedía por cada
+ * taxi en cada movimiento: cientos de veces por segundo con la flota en la
+ * calle. El panel tiene un solo tema, así que el valor no cambia nunca.
+ */
+const tokensResueltos = new Map<string, string>();
+
 export function token(name: string, fallback = 'transparent'): string {
   if (typeof document === 'undefined') return fallback;
+  const guardado = tokensResueltos.get(name);
+  if (guardado) return guardado;
   const raw = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-  return raw ? resolveColor(raw, fallback) : fallback;
+  if (!raw) return fallback;
+  const color = resolveColor(raw, fallback);
+  if (color !== fallback) tokensResueltos.set(name, color);
+  return color;
 }
 
 export interface MapPalette {
@@ -123,7 +136,7 @@ export function buildStyle(tilesUrl: string, palette: MapPalette): StyleSpecific
      */
     glyphs: '/fonts/{fontstack}/{range}.pbf',
     sources: {
-      paipa: {
+      base: {
         type: 'vector',
         url: `pmtiles://${tilesUrl}`,
         // Obligatoria por la licencia ODbL de los datos (§9.4).
@@ -140,7 +153,7 @@ export function buildStyle(tilesUrl: string, palette: MapPalette): StyleSpecific
       {
         id: 'uso-suelo',
         type: 'fill',
-        source: 'paipa',
+        source: 'base',
         'source-layer': 'landuse',
         filter: ['any', ['has', 'landuse'], ['has', 'leisure']],
         paint: {
@@ -159,7 +172,7 @@ export function buildStyle(tilesUrl: string, palette: MapPalette): StyleSpecific
       {
         id: 'agua',
         type: 'fill',
-        source: 'paipa',
+        source: 'base',
         'source-layer': 'water',
         filter: ['==', ['geometry-type'], 'Polygon'],
         paint: { 'fill-color': palette.water },
@@ -167,7 +180,7 @@ export function buildStyle(tilesUrl: string, palette: MapPalette): StyleSpecific
       {
         id: 'cauces',
         type: 'line',
-        source: 'paipa',
+        source: 'base',
         'source-layer': 'water',
         filter: ['==', ['geometry-type'], 'LineString'],
         paint: {
@@ -184,7 +197,7 @@ export function buildStyle(tilesUrl: string, palette: MapPalette): StyleSpecific
       {
         id: 'vias-contorno',
         type: 'line',
-        source: 'paipa',
+        source: 'base',
         'source-layer': 'roads',
         filter: ['in', ['get', 'highway'], ['literal', [...MAJOR, ...MEDIUM]]],
         layout: { 'line-cap': 'round', 'line-join': 'round' },
@@ -196,7 +209,7 @@ export function buildStyle(tilesUrl: string, palette: MapPalette): StyleSpecific
       {
         id: 'vias-menores',
         type: 'line',
-        source: 'paipa',
+        source: 'base',
         'source-layer': 'roads',
         filter: ['!', ['in', ['get', 'highway'], ['literal', [...MAJOR, ...MEDIUM]]]],
         minzoom: 13,
@@ -210,7 +223,7 @@ export function buildStyle(tilesUrl: string, palette: MapPalette): StyleSpecific
       {
         id: 'vias',
         type: 'line',
-        source: 'paipa',
+        source: 'base',
         'source-layer': 'roads',
         filter: ['in', ['get', 'highway'], ['literal', [...MAJOR, ...MEDIUM]]],
         layout: { 'line-cap': 'round', 'line-join': 'round' },
@@ -223,7 +236,7 @@ export function buildStyle(tilesUrl: string, palette: MapPalette): StyleSpecific
       {
         id: 'edificios',
         type: 'fill',
-        source: 'paipa',
+        source: 'base',
         'source-layer': 'buildings',
         minzoom: 15,
         paint: { 'fill-color': palette.line, 'fill-opacity': 0.7 },
@@ -232,7 +245,7 @@ export function buildStyle(tilesUrl: string, palette: MapPalette): StyleSpecific
       {
         id: 'nombres-via',
         type: 'symbol',
-        source: 'paipa',
+        source: 'base',
         'source-layer': 'roads',
         minzoom: 15,
         filter: ['has', 'name'],
@@ -251,7 +264,7 @@ export function buildStyle(tilesUrl: string, palette: MapPalette): StyleSpecific
       {
         id: 'lugares',
         type: 'symbol',
-        source: 'paipa',
+        source: 'base',
         'source-layer': 'places',
         filter: ['has', 'name'],
         layout: {
@@ -282,7 +295,8 @@ export function buildStyle(tilesUrl: string, palette: MapPalette): StyleSpecific
 /** El archivo de teselas de Paipa; lo comparten el mapa de operación y los formularios. */
 export const TILES_URL: string = import.meta.env.VITE_PMTILES_URL ?? '/tiles/paipa.pmtiles';
 
-export const PAIPA_CENTER: [number, number] = [-73.1142, 5.7803];
+/** La plaza de Paipa: centro inicial del mapa. */
+export const CENTRO_DEL_MAPA: [number, number] = [-73.1142, 5.7803];
 
 /** Una sola vez por página: registrar el protocolo dos veces lanza error. */
 let protocolRegistered = false;

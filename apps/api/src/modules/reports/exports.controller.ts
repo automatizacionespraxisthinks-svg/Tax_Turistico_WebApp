@@ -6,7 +6,11 @@ import { zodBody } from '../../common/zod.pipe';
 import { RequierePermiso, SessionGuard } from '../identity/guards';
 import { ExportsService } from './exports.service';
 
-const fecha = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const fecha = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/)
+  // Que exista: «2026-02-30» llegaba a Postgres y la exportación fallaba.
+  .refine((v) => !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v), 'Esa fecha no existe');
 
 const solicitudSchema = z
   .object({

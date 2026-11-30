@@ -48,8 +48,11 @@ export const redisKeys = {
   driverMeta: (driverId: string) => `driver:${driverId}:meta`,
   /** Limitación de tasa por sujeto. */
   rateLimit: (subject: string, window: number) => `rl:${subject}:${window}`,
-  /** Marca de oleada en curso, para no lanzar dos a la vez. */
-  dispatchLock: (rideId: string) => `dispatch:${rideId}:lock`,
+  /**
+   * Cerrojo corto mientras una carrera pasa de una oleada a la siguiente
+   * (ver `DispatchService.escalate`).
+   */
+  escalada: (rideId: string) => `dispatch:${rideId}:escalando`,
   /**
    * Dirección ya resuelta. En un pueblo las mismas direcciones se repiten
    * mucho, y cada consulta al geocodificador se paga y se espera.
@@ -58,7 +61,9 @@ export const redisKeys = {
    * respuestas guardadas con el filtro viejo pueden ser puntos equivocados,
    * y con la clave nueva se vuelven a preguntar en vez de reutilizarse.
    */
-  geocode: (consulta: string) => `geo:q2:${consulta}`,
+  // q3 (30/11/2026): la lectura nueva de direcciones; lo guardado con q2
+  // puede traer puntos de otra cuadra (ver `diferenciaConLaPedida`).
+  geocode: (consulta: string) => `geo:q3:${consulta}`,
   /** El uso de Google de un día en Paipa (YYYY-MM-DD): un hash de contadores. */
   geocodeUso: (dia: string) => `geo:uso:${dia}`,
 } as const;

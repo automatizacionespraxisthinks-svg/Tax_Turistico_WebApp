@@ -27,6 +27,12 @@ export type AreaDePermiso = (typeof AREAS_DE_PERMISO)[number];
 
 export const PERMISOS = [
   {
+    clave: 'carreras.crear',
+    area: 'Operación',
+    nombre: 'Crear carreras',
+    descripcion: 'Registrar desde el panel la carrera de un cliente que llamó o llegó a la oficina; se despacha como las de WhatsApp.',
+  },
+  {
     clave: 'carreras.despachar',
     area: 'Operación',
     nombre: 'Relanzar y asignar carreras',
@@ -71,6 +77,20 @@ export const PERMISOS = [
       'Dar de baja definitiva a un conductor y borrar sus datos personales. No se puede deshacer; queda en la auditoría.',
   },
   {
+    clave: 'documentos.excepcion',
+    area: 'Flota',
+    nombre: 'Habilitar por excepción',
+    descripcion:
+      'Dejar trabajar a un conductor o a un vehículo con un documento vencido, por unos días y con un motivo. Queda en la auditoría.',
+  },
+  {
+    clave: 'documentos.configurar',
+    area: 'Flota',
+    nombre: 'Configurar documentos',
+    descripcion:
+      'Decidir qué documentos se exigen, cuáles avisan y cuáles bloquean, con cuántos días se recuerda, y activar el bloqueo.',
+  },
+  {
     clave: 'zonas.gestionar',
     area: 'Zonas',
     nombre: 'Gestionar zonas y oleadas',
@@ -94,6 +114,13 @@ export const PERMISOS = [
     nombre: 'Exportar reportes',
     descripcion: 'Descargar las carreras en Excel o PDF.',
     requiere: 'reportes.ver',
+  },
+  {
+    clave: 'operadoras.ver',
+    area: 'Reportes',
+    nombre: 'Ver el trabajo de las operadoras',
+    descripcion:
+      'La sección Operadoras: cuántas carreras registró cada persona de la oficina, cuántas asignó a mano, relanzó o canceló, y a qué horas.',
   },
   {
     clave: 'clientes.datos',
@@ -145,11 +172,12 @@ export function esPermiso(valor: string): valor is Permiso {
 }
 
 /**
- * Lo que podía hacer un operador antes de que hubiera roles editables. La
- * migración siembra el rol `operador` con esto, así que nadie pierde nada al
- * desplegar.
+ * Los permisos del rol `operador` recién desplegado: lo que podía hacer
+ * antes de que hubiera roles editables (la migración 0018 lo siembra con
+ * eso, así que nadie pierde nada) más `carreras.crear`, que le da la 0028.
  */
 export const PERMISOS_DEL_OPERADOR: Permiso[] = [
+  'carreras.crear',
   'carreras.despachar',
   'carreras.corregir',
   'carreras.cancelar',
@@ -191,7 +219,6 @@ export const rolSchema = z.object({
   description: z.string().trim().max(200).optional(),
   permissions: z.array(z.string()).max(CLAVES_DE_PERMISO.length * 2),
 });
-export type RolEntrada = z.infer<typeof rolSchema>;
 
 /** «Supervisor nocturno» → `supervisor-nocturno`: la clave que guarda el usuario. */
 export function claveDeRol(nombre: string): string {

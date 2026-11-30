@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import type { Driver, Place, Ride, WahaSession, Zone } from '@tax/shared';
-import { OPEN_RIDE_STATUSES, estimateEtaMinutes, haversineKm, pointInPolygon, type Point } from '@tax/shared';
+import { OPEN_RIDE_STATUSES, pointInPolygon, type Point } from '@tax/shared';
 import { ApiError, api } from '../api/client';
 import { connectOfficeSocket, type OfficeAlert } from '../api/socket';
 import { sonarAlarma } from './alarma';
@@ -95,10 +95,6 @@ export function useLive<T>(selector: (snapshot: LiveState) => T): T {
   );
 }
 
-export function getLive(): LiveState {
-  return state;
-}
-
 /* ------------------------------------------------------------- cargas --- */
 
 /**
@@ -163,7 +159,11 @@ export async function loadRideDetail(rideId: string): Promise<Ride> {
   conDetalle.add(rideId);
   const row = await api.get<ApiRideDetail>(`/v1/admin/rides/${rideId}`);
   const detailed = toRideDetail(row);
-  emit({ rides: state.rides.map((ride) => (ride.id === rideId ? detailed : ride)) });
+  emit({
+    rides: state.rides.some((ride) => ride.id === rideId)
+      ? state.rides.map((ride) => (ride.id === rideId ? detailed : ride))
+      : [...state.rides, detailed],
+  });
   return detailed;
 }
 
@@ -197,13 +197,20 @@ function scheduleRefresh(): void {
  * se pinta una sola vez, con el punto bueno de cada taxi.
  */
 const movimientos = new Map<string, Point>();
+/*
+ * Cada cuánto se aplican (27/11/2026). Antes era una vez por cuadro: con la
+ * flota en la calle, toda la pantalla de Operación se volvía a calcular
+ * decenas de veces por segundo. El mapa ya no lo necesita: desliza cada taxi
+ * por su cuenta entre una posición y la siguiente.
+ */
+const TANDA_DE_MOVIMIENTOS_MS = 400;
 let frameMovimientos: number | undefined;
 
 function encolarMovimiento(driverId: string, point: Point): void {
   movimientos.set(driverId, point);
   if (frameMovimientos !== undefined) return;
 
-  frameMovimientos = window.requestAnimationFrame(() => {
+  frameMovimientos = window.setTimeout(() => {
     frameMovimientos = undefined;
     if (movimientos.size === 0) return;
 
@@ -215,11 +222,11 @@ function encolarMovimiento(driverId: string, point: Point): void {
         return punto ? { ...driver, position: punto, positionAgeSeconds: 0 } : driver;
       }),
     });
-  });
+  }, TANDA_DE_MOVIMIENTOS_MS);
 }
 
 function olvidarMovimientos(): void {
-  if (frameMovimientos !== undefined) window.cancelAnimationFrame(frameMovimientos);
+  if (frameMovimientos !== undefined) window.clearTimeout(frameMovimientos);
   frameMovimientos = undefined;
   movimientos.clear();
 }
@@ -441,36 +448,3 @@ export function zoneOf(point: Point): Zone | undefined {
   return state.zones.find((zone) => pointInPolygon(point, zone.polygon));
 }
 
-/**
- * Recuadro que encierra todas las zonas, con un margen.
- * Se calcula de los datos en vez de fijarlo: si mañana se añade una vereda
- * más lejos, el mapa la incluye sin tocar código.
- */
-export function zonesBoundingBox(zones: Zone[]): {
-  minLat: number;
-  maxLat: number;
-  minLng: number;
-  maxLng: number;
-} {
-  if (zones.length === 0) {
-    return { minLat: 5.696, maxLat: 5.844, minLng: -73.214, maxLng: -73.038 };
-  }
-
-  const points = zones.flatMap((zone) => zone.polygon);
-  const lats = points.map((p) => p.lat);
-  const lngs = points.map((p) => p.lng);
-  const margin = 0.012;
-
-  return {
-    minLat: Math.min(...lats) - margin,
-    maxLat: Math.max(...lats) + margin,
-    minLng: Math.min(...lngs) - margin,
-    maxLng: Math.max(...lngs) + margin,
-  };
-}
-
-export function etaForRide(ride: Ride, driver?: Driver): number | undefined {
-  if (!driver?.position || !ride.pickup.point) return ride.etaMinutes;
-  const zone = state.zones.find((z) => z.id === ride.zoneId) ?? zoneOf(ride.pickup.point);
-  return estimateEtaMinutes(haversineKm(driver.position, ride.pickup.point), zone?.tortuosity ?? 1.5);
-}

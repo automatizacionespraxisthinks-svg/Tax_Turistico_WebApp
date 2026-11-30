@@ -113,7 +113,7 @@ async function main(): Promise<void> {
     creadas.push(sinUbicar.body.id as string);
     assert(sinUbicar.body.pickupSource === 'sin_ubicar', 'una dirección que no se ubica queda sin ubicar', sinUbicar.body.pickupSource);
     const compartida = await call(`/v1/rides/${sinUbicar.body.id as string}/address`, 'PATCH', {
-      text: 'Vereda El Rosal, Paipa',
+      text: 'Vereda Monquirá, Paipa',
       point: { lat: 5.7651234, lng: -73.1301234 },
       link: 'https://www.google.com/maps?q=5.7651234,-73.1301234',
     });

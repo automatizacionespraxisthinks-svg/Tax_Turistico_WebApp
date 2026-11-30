@@ -1,5 +1,5 @@
 import { uuidv7 } from 'uuidv7';
-import { poligonoCircular } from '@tax/shared';
+import { RONDAS_DE_DESPACHO, RONDAS_RURALES_DE_DESPACHO, poligonoCircular } from '@tax/shared';
 import type { Database } from './db.module';
 import * as schema from './schema';
 
@@ -25,31 +25,32 @@ export const circulo = poligonoCircular;
  *
  * Antes eran rectángulos; cada radio, redondeado a 100 m, da la misma área
  * que tenía su rectángulo, así que la cobertura no crece ni se encoge: solo
- * cambia de forma. Ningún círculo se monta sobre otro: el hueco más estrecho, entre
- * Zona termal y Vereda Palermo, es de 0,44 km.
+ * cambia de forma. Ningún círculo se monta sobre otro.
+ *
+ * El 30/11/2026 se movieron tres veredas que caían fuera del municipio según
+ * el límite de OpenStreetMap: Toibita y Palermo estaban en Sotaquirá y El
+ * Salitre en Duitama. Ahora están donde OpenStreetMap ubica cada vereda en
+ * Paipa (migración 0040). El hueco más estrecho, entre Lago Sochagota y El
+ * Salitre, es de 0,13 km.
  */
 export const ZONES = [
   { name: 'Centro', kind: 'urbano' as const, lat: 5.7803, lng: -73.1142, radioKm: 1.3, tortuosity: 1.25 },
   { name: 'Lago Sochagota', kind: 'urbano' as const, lat: 5.756, lng: -73.13, radioKm: 1.2, tortuosity: 1.3 },
   { name: 'Zona termal', kind: 'urbano' as const, lat: 5.735, lng: -73.148, radioKm: 1.2, tortuosity: 1.35 },
-  { name: 'Vereda El Salitre', kind: 'rural' as const, lat: 5.814, lng: -73.076, radioKm: 2.6, tortuosity: 1.75 },
+  { name: 'Vereda El Salitre', kind: 'rural' as const, lat: 5.74792, lng: -73.11058, radioKm: 1.0, tortuosity: 1.75 },
   { name: 'Vereda Canocas', kind: 'rural' as const, lat: 5.73, lng: -73.07, radioKm: 2.9, tortuosity: 1.9 },
-  { name: 'Vereda Toibita', kind: 'rural' as const, lat: 5.815, lng: -73.17, radioKm: 2.9, tortuosity: 1.85 },
-  { name: 'Vereda Palermo', kind: 'rural' as const, lat: 5.725, lng: -73.185, radioKm: 2.6, tortuosity: 2.0 },
+  { name: 'Vereda Toibita', kind: 'rural' as const, lat: 5.80076, lng: -73.10884, radioKm: 0.9, tortuosity: 1.85 },
+  { name: 'Vereda Palermo', kind: 'rural' as const, lat: 5.898, lng: -73.19245, radioKm: 2.2, tortuosity: 2.0 },
 ];
 
-/** En lo urbano la oleada 1 es estrecha y rápida; en vereda, ancha y paciente. */
-export const URBAN_WAVES = [
-  { wave: 1 as const, radiusKm: 1.5, candidates: 3, timeoutSeconds: 45 },
-  { wave: 2 as const, radiusKm: 3.5, candidates: 5, timeoutSeconds: 60 },
-  { wave: 3 as const, radiusKm: 12, candidates: 12, timeoutSeconds: 90 },
-];
-
-export const RURAL_WAVES = [
-  { wave: 1 as const, radiusKm: 5, candidates: 3, timeoutSeconds: 70 },
-  { wave: 2 as const, radiusKm: 10, candidates: 6, timeoutSeconds: 90 },
-  { wave: 3 as const, radiusKm: 20, candidates: 14, timeoutSeconds: 120 },
-];
+/**
+ * Las rondas con que nace una zona: las de toda la ciudad. Desde el
+ * 26/11/2026 el despacho es por cercanía y no depende de la zona; la columna
+ * `zones.waves` se conserva porque es donde el panel guarda la regla, igual
+ * en todas (`CatalogoService.cambiarZona` las mantiene iguales).
+ */
+export const URBAN_WAVES = RONDAS_DE_DESPACHO;
+export const RURAL_WAVES = RONDAS_RURALES_DE_DESPACHO;
 
 export async function sembrarZonas(db: Database): Promise<number> {
   for (const zone of ZONES) {

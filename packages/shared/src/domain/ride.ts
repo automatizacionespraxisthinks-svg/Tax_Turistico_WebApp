@@ -1,5 +1,6 @@
+import { MEDIOS_DE_PAGO_ACEPTADOS, SERVICIOS, type MedioDePago, type Servicio } from './capacidades';
 import { z } from 'zod';
-import { pointSchema } from './geo';
+import { pointSchema, type WaveConfig } from './geo';
 
 /**
  * Estados de la carrera (§5.3 de la arquitectura).
@@ -47,9 +48,6 @@ export const OPEN_RIDE_STATUSES: RideStatus[] = [
  * instrucción de texto no es un tope.
  */
 export const MAX_CARRERAS_ACTIVAS = 5;
-
-/** Estados terminales: ya no admiten transiciones. */
-export const TERMINAL_RIDE_STATUSES: RideStatus[] = ['COMPLETED', 'CANCELLED'];
 
 export type TransitionActor = 'system' | 'driver' | 'operator' | 'customer';
 
@@ -203,11 +201,6 @@ export const RIDE_PROGRESS_ORDER: RideStatus[] = [
   'COMPLETED',
 ];
 
-export function rideProgressIndex(status: RideStatus): number {
-  const i = RIDE_PROGRESS_ORDER.indexOf(status);
-  return i === -1 ? RIDE_PROGRESS_ORDER.length : i;
-}
-
 export const VEHICLE_TYPES = ['sedan', 'hatchback', 'camioneta', 'van'] as const;
 export type VehicleType = (typeof VEHICLE_TYPES)[number];
 
@@ -289,6 +282,15 @@ export const createRideSchema = z.object({
    */
   pagoElectronico: z.boolean().default(false),
   /**
+   * El medio exacto (27/11/2026): `efectivo`, `nequi`, `daviplata` o `llave`.
+   * Solo se le ofrece a los conductores que reciben ese medio. Si no viene,
+   * vale lo que diga `pagoElectronico`: efectivo, o «algún medio
+   * electrónico» sin especificar.
+   */
+  medioPago: z.enum(MEDIOS_DE_PAGO_ACEPTADOS).optional(),
+  /** Un servicio que no presta cualquiera: mascotas, licorera o cables de inicio. */
+  servicio: z.enum(SERVICIOS).optional(),
+  /**
    * La línea de WhatsApp por la que escribió el cliente (20/11/2026). Vale
    * cualquiera de las tres formas que n8n puede tener a mano: el nombre de
    * la sesión de WAHA, el número de la línea (con o sin +57) o su nombre en
@@ -322,6 +324,49 @@ export const createRideSchema = z.object({
 });
 export type CreateRideInput = z.infer<typeof createRideSchema>;
 
+/**
+ * Un celular colombiano como lo escribe una persona («300 123 4567»,
+ * «+57 300-123-4567», «573001234567») en el formato de la base: +57 y diez
+ * dígitos. Lo demás se deja como llegó para que lo rechace la validación.
+ */
+export function telefonoColombiano(texto: string): string {
+  const limpio = texto.replace(/[\s\-().]/g, '');
+  if (/^3\d{9}$/.test(limpio)) return `+57${limpio}`;
+  if (/^57\d{10}$/.test(limpio)) return `+${limpio}`;
+  return limpio;
+}
+
+/**
+ * Una carrera que la operadora registra desde el panel (24/11/2026): un
+ * cliente que llamó o llegó a la oficina. Es la misma carrera de WhatsApp
+ * —se despacha por oleadas y el conductor la acepta en su teléfono— pero sin
+ * lo que solo manda n8n (foto de Chatwoot, autorización por WhatsApp, línea).
+ * La API la marca con la línea «Oficina».
+ */
+export const crearCarreraOficinaSchema = z.object({
+  customerPhone: z
+    .string()
+    .transform(telefonoColombiano)
+    .pipe(z.string().regex(/^\+\d{8,15}$/, 'Escribe el celular del cliente, por ejemplo 300 123 4567')),
+  customerName: z.string().trim().min(2, 'Escribe el nombre del cliente').max(80),
+  pickup: rideAddressSchema,
+  dropoff: rideAddressSchema.optional(),
+  vehicleType: z.enum(VEHICLE_TYPES).default('sedan'),
+  passengers: z.coerce.number().int().min(1).max(8).default(1),
+  /** Varios taxis al mismo punto, como `cantidad` en el pedido de n8n. */
+  cantidad: z.coerce.number().int().min(1).max(MAX_CARRERAS_ACTIVAS).default(1),
+  pagoElectronico: z.boolean().default(false),
+  medioPago: z.enum(MEDIOS_DE_PAGO_ACEPTADOS).optional(),
+  servicio: z.enum(SERVICIOS).optional(),
+  notes: z.string().trim().max(280).optional(),
+  /**
+   * Cuántas carreras activas tiene ya el cliente, cuando la operadora le pide
+   * un taxi más a propósito (29/11/2026). Sin esto, un teléfono con una
+   * carrera en curso no puede tener otra.
+   */
+  otroTaxi: z.coerce.number().int().min(1).max(MAX_CARRERAS_ACTIVAS - 1).optional(),
+});
+
 export interface RideStatusEntry {
   from: RideStatus | null;
   to: RideStatus;
@@ -332,12 +377,53 @@ export interface RideStatusEntry {
 }
 
 /**
- * Las tres oleadas por radio, y una cuarta ronda que avisa a todos los
- * disponibles sin mirar distancia. La cuarta existe para probar los avisos
- * con pocos conductores y se apaga con `OLEADA_FINAL_A_TODOS=false`.
+ * Las tres rondas por cercanía, y una cuarta que ya no mira el tope de
+ * distancia: «los más cercanos que haya» (26/11/2026). Sale cuando en las
+ * tres rondas no hubo NADIE a quien avisar —ningún taxi a 3 km, lo normal en
+ * una vereda—. No sale si hubo a quién avisar y nadie aceptó: ahí la carrera
+ * se relanza cerca.
+ *
+ * Hasta el 26/11/2026 la cuarta era una ronda «a todos» de prueba
+ * (`OLEADA_FINAL_A_TODOS`). Se quitó: era la que hacía cruzar la ciudad, y
+ * dependía de que alguien se acordara de apagarla en producción. Las
+ * carreras viejas la conservan en su registro, sin `masCercanos`.
  */
 export type Oleada = 1 | 2 | 3 | 4;
 export const OLEADA_A_TODOS = 4 as const;
+
+/**
+ * Las rondas de despacho de fábrica, las mismas para toda la ciudad
+ * (26/11/2026). El despacho es por cercanía y no depende de la zona.
+ *
+ * Cada ronda avisa a TODOS los taxis disponibles dentro de su rango, no a
+ * unos pocos (decisión de Tax Turístico): así todos los que están cerca quedan en
+ * las mismas condiciones y se la lleva el primero que acepta. Si nadie la
+ * toma, el rango se amplía y se avisa a los que entran en el nuevo, y así
+ * hasta 3 km. `candidates` es solo un tope de seguridad por ronda: con
+ * `TODOS_EN_EL_RANGO` no recorta a nadie. Son solo el punto de partida: las
+ * vigentes se guardan en la base (`AjustesDespacho`) y se cambian en el panel.
+ */
+export const TODOS_EN_EL_RANGO = 200;
+export const RONDAS_DE_DESPACHO: (WaveConfig & { wave: 1 | 2 | 3 })[] = [
+  { wave: 1, radiusKm: 1, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 25 },
+  { wave: 2, radiusKm: 2, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 30 },
+  { wave: 3, radiusKm: 3, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 40 },
+];
+
+/**
+ * Las rondas para las carreras rurales (30/11/2026, Tax Turístico).
+ *
+ * Paipa es casi todo veredas: con 1, 2 y 3 km una carrera en una vereda no
+ * encuentra a nadie en las tres rondas y salta directo a «los más cercanos».
+ * Los rangos y los tiempos son los que usaban antes las zonas rurales de Tax
+ * Turístico (5, 10 y 20 km; 70, 90 y 120 s): más tiempo para contestar,
+ * porque el taxi tarda más en llegar.
+ */
+export const RONDAS_RURALES_DE_DESPACHO: (WaveConfig & { wave: 1 | 2 | 3 })[] = [
+  { wave: 1, radiusKm: 5, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 70 },
+  { wave: 2, radiusKm: 10, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 90 },
+  { wave: 3, radiusKm: 20, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 120 },
+];
 
 /**
  * Lo que hizo cada oleada, también las que no encontraron a nadie.
@@ -358,8 +444,14 @@ export interface WaveLogEntry {
   startedAt: string;
   /** Cuándo vence. Nulo si no encontró a nadie y escaló en el acto. */
   expiresAt: string | null;
-  /** Radio de búsqueda. Nulo en la ronda a todos, que no mira distancia. */
+  /** Radio de búsqueda. Nulo en la cuarta ronda, que no mira el tope de distancia. */
   radiusKm: number | null;
+  /**
+   * La cuarta ronda fue «los más cercanos que haya»: no había ningún taxi
+   * dentro del tope y se avisó a los más cercanos disponibles. Ausente en
+   * las carreras viejas, cuya cuarta ronda era «a todos».
+   */
+  masCercanos?: boolean;
   /** Conductores nuevos de esta oleada. */
   candidates: number;
   /**
@@ -415,6 +507,10 @@ export interface Ride {
   passengers: number;
   /** Paga con pago electrónico; ausente o falso, en efectivo. */
   pagoElectronico?: boolean;
+  /** El medio exacto; ausente en carreras de antes del 27/11/2026. */
+  medioPago?: MedioDePago;
+  /** Mascotas, licorera o cables de inicio, si la carrera es de eso. */
+  servicio?: Servicio;
   /**
    * Lo que se recorrió, una vez conocido el destino. Ausente mientras la
    * carrera no ha terminado, y también después si el conductor cerró sin GPS.
@@ -448,6 +544,19 @@ export interface Ride {
   cancelledBy?: TransitionActor;
   /** Si la canceló el conductor, la clave del motivo que eligió. */
   cancelCode?: string;
+  /* Para el listado (29/11/2026); ausentes si la API no se ha actualizado. */
+  /** La operadora que la registró; ausente si llegó por WhatsApp. */
+  createdByName?: string;
+  /** El taxi que la llevó, guardado con la carrera: sirve para las de otros días. */
+  driverName?: string;
+  driverCode?: string;
+  vehiclePlate?: string;
+  /** El número del móvil. */
+  vehicleMovil?: string;
+  assignedAt?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  updatedAt?: string;
 }
 
 /** Código legible de carrera: R-AAAA-NNNNNN. */

@@ -111,8 +111,8 @@ function hojaResumen(
   ws.addRow([opciones.titulo]).font = { bold: true, size: 14 };
   ws.addRow([
     periodo.dias
-      ? `Periodo: ${periodo.texto} (días completos, hora de Paipa)`
-      : `Del ${formatoFechaHora(periodo.desde)} al ${formatoFechaHora(periodo.hasta)} (hora de Paipa)`,
+      ? `Periodo: ${periodo.texto} (días completos, hora de Colombia)`
+      : `Del ${formatoFechaHora(periodo.desde)} al ${formatoFechaHora(periodo.hasta)} (hora de Colombia)`,
   ]);
   ws.addRow([`Filtros: ${opciones.filtros ?? 'ninguno, toda la operación'}`]);
   ws.addRow([`Generado por ${opciones.pedidoPor}`]).font = { color: { argb: 'FF6B7280' } };

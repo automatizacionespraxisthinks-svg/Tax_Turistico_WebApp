@@ -147,7 +147,40 @@ export class RolesService {
     input: { name?: string; description?: string; permissions?: string[]; codigo?: string },
     actor: ActorConPermisos,
   ) {
+    await this.db.transaction((tx) => this.actualizarEnTx(tx, key, input, actor, false));
+    this.logger.log({ key, actor: actor.name }, 'Rol editado');
+  }
+
+  /**
+   * Los permisos de varios roles a la vez, con un solo código (30/11/2026).
+   *
+   * La tabla de roles del panel deja mover interruptores de varios roles y
+   * guardar al final. El código del teléfono sirve una sola vez, así que no
+   * alcanza para un envío por rol: se confirma una vez y se guardan todos en
+   * la misma transacción. Si uno falla, no se guarda ninguno.
+   */
+  async updateVarios(
+    cambios: { key: string; permissions: string[] }[],
+    codigo: string | undefined,
+    actor: ActorConPermisos,
+  ) {
     await this.db.transaction(async (tx) => {
+      await this.identity.confirmarConSegundoFactor(tx as unknown as Database, actor.id, codigo);
+      for (const cambio of cambios) {
+        await this.actualizarEnTx(tx, cambio.key, { permissions: cambio.permissions }, actor, true);
+      }
+    });
+    this.logger.log({ roles: cambios.map((c) => c.key), actor: actor.name }, 'Permisos de varios roles editados');
+  }
+
+  private async actualizarEnTx(
+    tx: Parameters<Parameters<Database['transaction']>[0]>[0],
+    key: string,
+    input: { name?: string; description?: string; permissions?: string[]; codigo?: string },
+    actor: ActorConPermisos,
+    yaConfirmado: boolean,
+  ) {
+    {
       const [rol] = await tx.select().from(roles).where(eq(roles.key, key)).for('update').limit(1);
       if (!rol) throw new AppError('NOT_FOUND', 'El rol no existe');
 
@@ -168,7 +201,7 @@ export class RolesService {
 
       const despues = input.permissions ? this.validarPermisos(input.permissions, actor) : antes;
       const cambianPermisos = despues.join() !== antes.join();
-      if (cambianPermisos) {
+      if (cambianPermisos && !yaConfirmado) {
         await this.identity.confirmarConSegundoFactor(tx as unknown as Database, actor.id, input.codigo);
       }
 
@@ -196,9 +229,7 @@ export class RolesService {
         },
         tx as unknown as Database,
       );
-    });
-
-    this.logger.log({ key, actor: actor.name }, 'Rol editado');
+    }
   }
 
   /** Solo los creados en el panel, y sin nadie que lo tenga, ni siquiera desactivado. */

@@ -1,3 +1,4 @@
+import type { Capacidad, MedioDePago, Servicio } from '@tax/shared';
 import type {
   Driver,
   DriverStatus,
@@ -46,6 +47,8 @@ export interface ApiRide {
   passengers: number;
   /** Ausente si la API todavía no se ha actualizado: efectivo. */
   pagoElectronico?: boolean;
+  medioPago?: MedioDePago | null;
+  servicio?: Servicio | null;
   distanceKm: number | null;
   dropoffSource: 'cliente' | 'conductor' | null;
   pickupPhotoAt: string | null;
@@ -63,6 +66,15 @@ export interface ApiRide {
   /** Ausentes si la API todavía no se ha actualizado. */
   cancelledBy?: RideStatusEntry['actor'] | null;
   cancelCode?: string | null;
+  createdByName?: string | null;
+  driverName?: string | null;
+  driverCode?: string | null;
+  vehiclePlate?: string | null;
+  vehicleInternalNumber?: string | null;
+  assignedAt?: string | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  updatedAt?: string | null;
 }
 
 export interface ApiRideDetail extends ApiRide {
@@ -100,11 +112,15 @@ export interface ApiDriver {
   active: boolean;
   esPrueba?: boolean;
   aceptaPagoElectronico?: boolean;
+  capacidades?: Capacidad[];
   /** Solo mientras la suspensión sigue en pie. */
   suspendidoHasta?: string | null;
   motivoSuspension?: string | null;
   licenseExpiresOn?: string | null;
   licenseRestriction?: string | null;
+  tieneCedula?: boolean;
+  papelesVence?: string | null;
+  extra?: Record<string, string>;
   moviles?: {
     vehicleId?: string;
     origen?: 'listado' | 'panel';
@@ -180,6 +196,9 @@ export function toRide(row: ApiRide): Ride {
     vehicleType: row.vehicleType,
     passengers: row.passengers,
     pagoElectronico: row.pagoElectronico ?? false,
+    // De una API sin actualizar solo llega la marca de antes.
+    medioPago: row.medioPago ?? (row.pagoElectronico ? 'electronico' : 'efectivo'),
+    servicio: row.servicio ?? undefined,
     distanceKm: row.distanceKm ?? undefined,
     dropoffSource: row.dropoffSource ?? undefined,
     pickupPhotoAt: row.pickupPhotoAt ?? undefined,
@@ -195,6 +214,15 @@ export function toRide(row: ApiRide): Ride {
     cancelReason: row.cancelReason ?? undefined,
     cancelledBy: row.cancelledBy ?? undefined,
     cancelCode: row.cancelCode ?? undefined,
+    createdByName: row.createdByName ?? undefined,
+    driverName: row.driverName ?? undefined,
+    driverCode: row.driverCode ?? undefined,
+    vehiclePlate: row.vehiclePlate ?? undefined,
+    vehicleMovil: row.vehicleInternalNumber ?? undefined,
+    assignedAt: row.assignedAt ?? undefined,
+    startedAt: row.startedAt ?? undefined,
+    finishedAt: row.finishedAt ?? undefined,
+    updatedAt: row.updatedAt ?? undefined,
     // El listado no trae historial ni ofertas: se piden al abrir el detalle.
     history: [],
     offers: [],
@@ -238,10 +266,14 @@ export function toDriver(row: ApiDriver): Driver {
     active: row.active,
     esPrueba: row.esPrueba ?? false,
     aceptaPagoElectronico: row.aceptaPagoElectronico ?? false,
+    capacidades: row.capacidades ?? [],
     suspendidoHasta: row.suspendidoHasta ?? undefined,
     motivoSuspension: row.motivoSuspension ?? undefined,
     licenciaVence: row.licenseExpiresOn ?? undefined,
     licenciaRestriccion: row.licenseRestriction ?? undefined,
+    tieneCedula: row.tieneCedula ?? false,
+    papelesVence: row.papelesVence ?? null,
+    extra: row.extra ?? {},
     moviles: (row.moviles ?? []).map((m) => ({
       vehiculoId: m.vehicleId,
       origen: m.origen,

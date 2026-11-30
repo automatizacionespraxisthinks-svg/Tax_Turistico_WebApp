@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tax Turístico Conductor</string>
+    <!-- Bajo el ícono: «Tax Turístico Conductor» se corta en casi todos los lanzadores. -->
+    <string name="nombre_en_lanzador">Tax Turístico</string>
+</resources>

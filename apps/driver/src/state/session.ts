@@ -1,4 +1,4 @@
-import type { Oleada, Point, RideStatus, VehicleType } from '@tax/shared';
+import type { MedioDePago, Oleada, Point, RideStatus, Servicio, VehicleType } from '@tax/shared';
 
 /**
  * Estado de la sesión del conductor.
@@ -27,6 +27,16 @@ export type Phase =
  */
 export type OrigenDelPunto = 'compartida' | 'catalogo' | 'geocodificada' | 'sin_ubicar';
 
+export interface CambioDeDireccion {
+  id: string;
+  tipo: 'direccion' | 'indicacion';
+  /** La dirección de antes («direccion») o la indicación que había («indicacion»). */
+  antes: string | null;
+  /** La dirección nueva («direccion») o la indicación que se agregó («indicacion»). */
+  nuevo: string;
+  at: string;
+}
+
 export interface OfferedRide {
   /** Identificador de la carrera: es lo que apuntan los comandos. */
   rideId: string;
@@ -48,6 +58,9 @@ export interface OfferedRide {
    * antes de aceptar para no llevarse la sorpresa al cobrar.
    */
   pagoElectronico: boolean;
+  /** El medio exacto (Nequi, Daviplata, Llave) y el servicio, si los hay. */
+  medioPago?: MedioDePago;
+  servicio?: Servicio;
   distanceKm: number;
   etaMinutes: number;
   passengers: number;
@@ -69,6 +82,12 @@ export interface OfferedRide {
   startedAt?: number;
   /** Cuándo llegó la foto del lugar; ausente si el cliente no mandó ninguna. */
   pickupPhotoAt?: string;
+  /**
+   * El último cambio que hizo el cliente desde que el conductor aceptó
+   * (30/11/2026): otra dirección o una indicación nueva. La pantalla lo
+   * avisa hasta que el conductor toque «Entendido».
+   */
+  cambioDeDireccion?: CambioDeDireccion;
   /** Fin de la ventana de la oferta, en milisegundos. */
   expiresAt: number;
   wave: Oleada;
@@ -280,7 +299,16 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
        * esta guarda el resumen se borraría en el mismo instante en que
        * aparece: el conductor no llegaría a ver que la carrera quedó cerrada.
        */
-      if (state.phase === 'summary' && action.phase !== 'ride' && action.phase !== 'offer') {
+      // Pero si el servidor dice que ya no hay turno (lo cerró la oficina, o
+      // por falta de ubicación), se sale del resumen: si no, «Volver a estar
+      // disponible» dejaba al conductor esperando carreras sin turno.
+      if (
+        state.phase === 'summary' &&
+        action.phase !== 'ride' &&
+        action.phase !== 'offer' &&
+        action.phase !== 'off_shift' &&
+        action.phase !== 'login'
+      ) {
         return {
           ...state,
           ridesToday: action.totals?.rides ?? state.ridesToday,
@@ -326,6 +354,8 @@ interface ApiRide {
   pickupLink?: string | null;
   /** Ausente si la API todavía no se ha actualizado: efectivo. */
   pagoElectronico?: boolean;
+  medioPago?: MedioDePago | null;
+  servicio?: Servicio | null;
   passengers: number;
   vehicleType: VehicleType;
   notes: string | null;
@@ -334,6 +364,8 @@ interface ApiRide {
   customerPhone?: string;
   startedAt?: string | null;
   pickupPhotoAt?: string | null;
+  /** Desde el 30/11/2026; una API vieja no lo manda. */
+  cambioDeDireccion?: CambioDeDireccion | null;
 }
 
 /** Oferta recibida por socket (sin cliente). */
@@ -343,6 +375,8 @@ export interface ApiOffer {
   pickupText: string;
   pickupReference?: string | null;
   pagoElectronico?: boolean;
+  medioPago?: MedioDePago | null;
+  servicio?: Servicio | null;
   passengers: number;
   distanceKm: number;
   etaMinutes: number;
@@ -358,6 +392,8 @@ export function offerFromSocket(push: ApiOffer): OfferedRide {
     pickupText: push.pickupText,
     pickupReference: push.pickupReference ?? undefined,
     pagoElectronico: push.pagoElectronico ?? false,
+    medioPago: push.medioPago ?? undefined,
+    servicio: push.servicio ?? undefined,
     distanceKm: push.distanceKm,
     etaMinutes: push.etaMinutes,
     passengers: push.passengers,
@@ -382,6 +418,8 @@ export function offerFromRide(ride: ApiRide): OfferedRide {
     pickupSource: ride.pickupSource ?? undefined,
     pickupLink: ride.pickupLink ?? undefined,
     pagoElectronico: ride.pagoElectronico ?? false,
+    medioPago: ride.medioPago ?? undefined,
+    servicio: ride.servicio ?? undefined,
     distanceKm: 0,
     etaMinutes: ride.etaMinutes ?? 0,
     passengers: ride.passengers,
@@ -391,6 +429,7 @@ export function offerFromRide(ride: ApiRide): OfferedRide {
     customerPhone: ride.customerPhone,
     startedAt: ride.startedAt ? new Date(ride.startedAt).getTime() : undefined,
     pickupPhotoAt: ride.pickupPhotoAt ?? undefined,
+    cambioDeDireccion: ride.cambioDeDireccion ?? undefined,
     expiresAt: Date.now(),
     wave: 1,
   };

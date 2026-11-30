@@ -63,17 +63,6 @@ export function usePlazos() {
   });
 }
 
-export function useAuditLog(limit = 50) {
-  return useQuery({
-    queryKey: ['audit', limit],
-    queryFn: () => api.get<AuditEntry[]>(`/v1/audit?limit=${limit}`),
-    staleTime: 30_000,
-    // La bitácora pide «Ver la auditoría»: sin él llega un 403 y la pantalla
-    // lo trata como «sin permiso», no como un fallo.
-    retry: false,
-  });
-}
-
 export function useAuditVerification() {
   return useQuery({
     queryKey: ['audit-verify'],
@@ -121,3 +110,4 @@ export function usePuede(): (permiso: Permiso) => boolean {
   const permisos = sesion.data?.user.permissions;
   return (permiso) => permisos?.includes(permiso) ?? false;
 }
+

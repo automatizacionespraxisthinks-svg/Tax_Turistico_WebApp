@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { Pool } from 'pg';
+import { CENTRO } from './coordenadas';
 
 /**
  * Prueba de extremo a extremo de la idempotencia, contra la API en marcha.
@@ -14,7 +15,6 @@ import { Pool } from 'pg';
 
 const BASE = process.env.API_BASE ?? 'http://localhost:3000';
 const API_KEY = process.argv[2] ?? process.env.TAX_API_KEY;
-const CENTRO = { lat: 5.7803, lng: -73.1142 };
 const FUERA = { lat: 5.95, lng: -73.1142 };
 
 let fallos = 0;

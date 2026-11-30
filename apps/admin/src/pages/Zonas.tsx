@@ -1,44 +1,33 @@
 import { useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
-import { Crosshair, MapPin, Plus, Radar, Save } from 'lucide-react';
-import type { Place, WaveConfig, Zone } from '@tax/shared';
-import { cambiosZonaSchema } from '@tax/shared';
-import {
-  Button,
-  Card,
-  CardHeader,
-  EmptyState,
-  Field,
-  Input,
-  SectionLabel,
-  StatusPill,
-  Tabs,
-  staggerItem,
-  staggerList,
-  transition,
-  useToast,
-} from '@tax/ui';
-import { ApiError, api } from '../api/client';
+import { useSearchParams } from 'react-router';
+import { motion } from 'motion/react';
+import { MapPin, Plus } from 'lucide-react';
+import type { Place } from '@tax/shared';
+import { Button, Card, EmptyState, Input, StatusPill, Tabs } from '@tax/ui';
 import { usePlaces, usePuede } from '../api/queries';
-import { actions, useLive, zoneOf } from '../live/store';
-import { FormularioLugar, FormularioMoverZona, FormularioZona } from '../components/FormulariosCatalogo';
+import { useLive } from '../live/store';
+import { FormularioLugar, FormularioZona } from '../components/FormulariosCatalogo';
+import { Despacho } from '../components/zonas/Despacho';
+import { ZonasDeEstadistica } from '../components/zonas/ZonasDeEstadistica';
 
-type Tab = 'zonas' | 'lugares';
+type Tab = 'despacho' | 'zonas' | 'lugares';
 
 /**
- * Zonas y lugares.
+ * Despacho y zonas (reorganizada el 29/11/2026), en tres pestañas:
  *
- * Las zonas son los círculos donde hay servicio, cada uno con sus oleadas;
- * los lugares, los sitios que los clientes nombran sin dirección («la
- * terminal»), con las palabras clave con que el asistente los reconoce. Los
- * dos se crean aquí, en una ventana sobre la vista.
+ *  - Despacho, la principal: las tres rondas por cercanía que deciden a quién
+ *    se le ofrece cada carrera. Es lo que se modifica.
+ *  - Zonas de estadística: los barrios y las veredas. No deciden a quién se
+ *    le avisa; dicen dónde hay más movimiento.
+ *  - Lugares: los sitios que los clientes nombran sin dirección («la
+ *    terminal»), con las palabras con que el asistente los reconoce.
  *
- * Crear una zona o cambiar sus oleadas pide «Gestionar zonas y oleadas»:
- * cambia cómo se despacha. Los lugares, «Gestionar lugares». Sin ellos, las
- * dos pestañas se ven pero no se tocan.
+ * Cambiar el despacho o las zonas pide «Gestionar zonas y oleadas»; los
+ * lugares, «Gestionar lugares». Sin ellos se ve todo pero no se toca.
  */
 export function Zonas() {
-  const [tab, setTab] = useState<Tab>('zonas');
+  const [params, setParams] = useSearchParams();
+  const tab: Tab = (['despacho', 'zonas', 'lugares'] as const).find((t) => t === params.get('ver')) ?? 'despacho';
   const zoneCount = useLive((s) => s.zones.length);
   const places = usePlaces();
   const puede = usePuede();
@@ -53,17 +42,13 @@ export function Zonas() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Tabs
           value={tab}
-          onChange={setTab}
+          onChange={(t: Tab) => setParams(t === 'despacho' ? {} : { ver: t }, { replace: true })}
           options={[
-            { value: 'zonas', label: 'Zonas y oleadas', count: zoneCount },
-            { value: 'lugares', label: 'Catálogo de lugares', count: places.data?.length },
+            { value: 'despacho', label: 'Despacho' },
+            { value: 'zonas', label: 'Zonas de estadística', count: zoneCount },
+            { value: 'lugares', label: 'Lugares', count: places.data?.length },
           ]}
         />
-        {tab === 'zonas' && zonasEditables ? (
-          <Button variant="primary" icon={<Plus className="size-3.5" />} onClick={() => setZonaNueva(true)}>
-            Nueva zona
-          </Button>
-        ) : null}
         {tab === 'lugares' && lugaresEditables ? (
           <Button variant="primary" icon={<Plus className="size-3.5" />} onClick={() => setLugarAbierto('nuevo')}>
             Nuevo lugar
@@ -71,24 +56,17 @@ export function Zonas() {
         ) : null}
       </div>
 
-      <AnimatePresence mode="wait" initial={false}>
-        <motion.div
-          key={tab}
-          initial={{ opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -6 }}
-          transition={transition.base}
-        >
-          {tab === 'zonas' ? <ZonasYOleadas editable={zonasEditables} /> : null}
-          {tab === 'lugares' ? (
-            <Lugares
-              places={places.data ?? []}
-              onAbrir={lugaresEditables ? (lugar) => setLugarAbierto(lugar) : undefined}
-              onNuevo={lugaresEditables ? () => setLugarAbierto('nuevo') : undefined}
-            />
-          ) : null}
-        </motion.div>
-      </AnimatePresence>
+      {tab === 'despacho' ? <Despacho editable={zonasEditables} /> : null}
+      {tab === 'zonas' ? (
+        <ZonasDeEstadistica editable={zonasEditables} verCifras={puede('reportes.ver')} onNueva={() => setZonaNueva(true)} />
+      ) : null}
+      {tab === 'lugares' ? (
+        <Lugares
+          places={places.data ?? []}
+          onAbrir={lugaresEditables ? (lugar) => setLugarAbierto(lugar) : undefined}
+          onNuevo={lugaresEditables ? () => setLugarAbierto('nuevo') : undefined}
+        />
+      ) : null}
 
       <FormularioZona open={zonaNueva} onClose={() => setZonaNueva(false)} />
       <FormularioLugar
@@ -98,250 +76,6 @@ export function Zonas() {
         lugares={places.data ?? []}
       />
     </div>
-  );
-}
-
-/* -------------------------------------------------------------------- zonas */
-
-function ZonasYOleadas({ editable }: { editable: boolean }) {
-  const zones = useLive((s) => s.zones);
-  const [editing, setEditing] = useState<string | null>(null);
-
-  return (
-    <motion.div
-      variants={staggerList(zones.length)}
-      initial="hidden"
-      animate="visible"
-      className="grid gap-3 lg:grid-cols-2"
-    >
-      {zones.map((zone) => (
-        <motion.div key={zone.id} variants={staggerItem}>
-          <TarjetaZona
-            zone={zone}
-            editable={editable}
-            open={editing === zone.id}
-            onToggle={() => setEditing(editing === zone.id ? null : zone.id)}
-            onClose={() => setEditing(null)}
-          />
-        </motion.div>
-      ))}
-    </motion.div>
-  );
-}
-
-function TarjetaZona({
-  zone,
-  editable,
-  open,
-  onToggle,
-  onClose,
-}: {
-  zone: Zone;
-  editable: boolean;
-  open: boolean;
-  onToggle: () => void;
-  onClose: () => void;
-}) {
-  const { push } = useToast();
-  /*
-   * Conductores en turno cuya última posición cae dentro de la zona. Antes
-   * decía «0 conductores habituales» a todas: el dato no existía.
-   */
-  const enLaZona = useLive(
-    (s) => s.drivers.filter((d) => d.status !== 'OFF_SHIFT' && d.position && zoneOf(d.position)?.id === zone.id).length,
-  );
-  // Lo que se escribe vive aquí hasta guardar; un refresco de las zonas no lo pisa.
-  const [waves, setWaves] = useState<WaveConfig[]>(zone.waves);
-  const [guardando, setGuardando] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [marcando, setMarcando] = useState(false);
-  const [moviendo, setMoviendo] = useState(false);
-
-  /** Hace de esta zona el punto de partida de las carreras que no se ubican. */
-  const usarDePartida = async () => {
-    setMarcando(true);
-    setError(null);
-    try {
-      await api.patch(`/v1/admin/zones/${zone.id}`, { esReferencia: true });
-      await actions.refreshZones();
-      push({
-        tone: 'positive',
-        title: `${zone.name} es el punto de partida`,
-        description: 'Las carreras que no se puedan ubicar se despachan desde su centro.',
-      });
-    } catch (causa) {
-      setError(causa instanceof ApiError ? causa.message : 'No se pudo cambiar.');
-    } finally {
-      setMarcando(false);
-    }
-  };
-
-  const update = (wave: 1 | 2 | 3, patch: Partial<WaveConfig>) =>
-    setWaves((actuales) => actuales.map((w) => (w.wave === wave ? { ...w, ...patch } : w)));
-
-  const abrirOCerrar = () => {
-    if (!open) setWaves(zone.waves);
-    setError(null);
-    onToggle();
-  };
-
-  const guardar = async () => {
-    const validacion = cambiosZonaSchema.safeParse({ waves });
-    if (!validacion.success) {
-      setError(validacion.error.issues[0]?.message ?? 'Revisa los valores');
-      return;
-    }
-    setGuardando(true);
-    setError(null);
-    try {
-      // Antes este botón solo mostraba «guardado»: no había a dónde mandarlo.
-      await api.patch(`/v1/admin/zones/${zone.id}`, { waves });
-      await actions.refreshZones();
-      onClose();
-      push({
-        tone: 'positive',
-        title: 'Oleadas guardadas',
-        description: `${zone.name}: las próximas carreras se despachan con los nuevos valores.`,
-      });
-    } catch (causa) {
-      setError(causa instanceof ApiError ? causa.message : 'No se pudo guardar.');
-    } finally {
-      setGuardando(false);
-    }
-  };
-
-  const vistas = open ? waves : zone.waves;
-
-  return (
-    <Card className="space-y-3">
-      <CardHeader
-        title={zone.name}
-        subtitle={`Factor de tortuosidad ${zone.tortuosity.toFixed(2)} · ${enLaZona} ${enLaZona === 1 ? 'conductor' : 'conductores'} en la zona ahora`}
-        actions={
-          <>
-            {zone.esReferencia ? (
-              <span title="Las carreras que no se pueden ubicar se despachan desde el centro de esta zona">
-                <StatusPill tone="accent" dot={false}>
-                  <Crosshair className="size-3" /> punto de partida
-                </StatusPill>
-              </span>
-            ) : null}
-            <StatusPill tone={zone.kind === 'urbano' ? 'info' : 'positive'} dot={false}>
-              {zone.kind === 'urbano' ? 'urbano' : 'vereda'}
-            </StatusPill>
-            {editable ? (
-              <Button size="sm" variant="ghost" onClick={() => setMoviendo(true)}>
-                Mover
-              </Button>
-            ) : null}
-            {editable ? (
-              <Button size="sm" onClick={abrirOCerrar}>
-                {open ? 'Cerrar' : 'Editar'}
-              </Button>
-            ) : null}
-          </>
-        }
-      />
-
-      <FormularioMoverZona zona={zone} open={moviendo} onClose={() => setMoviendo(false)} />
-
-      <div className="grid grid-cols-3 gap-2">
-        {vistas.map((wave) => (
-          <div key={wave.wave} className="rounded-md border border-line bg-surface-sunk px-2.5 py-2">
-            <p className="flex items-center gap-1 text-micro font-semibold uppercase tracking-[0.06em] text-ink-muted">
-              <Radar className="size-3" />
-              Oleada {wave.wave}
-            </p>
-            <p className="mt-1 tnum text-base text-ink">{wave.radiusKm} km</p>
-            <p className="tnum text-micro text-ink-muted">
-              {wave.candidates} candidatos · {wave.timeoutSeconds} s
-            </p>
-          </div>
-        ))}
-      </div>
-
-      <AnimatePresence initial={false}>
-        {open ? (
-          <motion.div
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: 'auto' }}
-            exit={{ opacity: 0, height: 0 }}
-            transition={transition.base}
-            className="overflow-hidden"
-          >
-            <div className="space-y-3 border-t border-line pt-3">
-              <SectionLabel>Parámetros por oleada</SectionLabel>
-              {waves.map((wave) => (
-                <div key={wave.wave} className="grid grid-cols-3 gap-2">
-                  <Field label={`Radio oleada ${wave.wave} (km)`}>
-                    <Input
-                      type="number"
-                      step="0.5"
-                      value={wave.radiusKm}
-                      onChange={(e) => update(wave.wave, { radiusKm: Number(e.target.value) })}
-                    />
-                  </Field>
-                  <Field label="Candidatos">
-                    <Input
-                      type="number"
-                      value={wave.candidates}
-                      onChange={(e) => update(wave.wave, { candidates: Number(e.target.value) })}
-                    />
-                  </Field>
-                  <Field label="Vencimiento (s)">
-                    <Input
-                      type="number"
-                      step="5"
-                      value={wave.timeoutSeconds}
-                      onChange={(e) => update(wave.wave, { timeoutSeconds: Number(e.target.value) })}
-                    />
-                  </Field>
-                </div>
-              ))}
-
-              {error ? <p className="text-caption text-[var(--t-critical-ink)]">{error}</p> : null}
-
-              <div className="flex items-center justify-between gap-3 rounded-md border border-line px-3 py-2.5">
-                <div className="min-w-0">
-                  <p className="text-base text-ink">Punto de partida de las carreras sin ubicar</p>
-                  <p className="text-micro text-ink-muted">
-                    Cuando no se encuentra la dirección ni hay ubicación, las oleadas arrancan desde el
-                    centro de esta zona y el conductor llega leyendo la dirección. Solo una zona lo es.
-                  </p>
-                </div>
-                {zone.esReferencia ? (
-                  <span className="shrink-0 text-caption font-medium text-ink-secondary">Es esta</span>
-                ) : (
-                  <Button
-                    size="sm"
-                    className="shrink-0 whitespace-nowrap"
-                    loading={marcando}
-                    onClick={() => void usarDePartida()}
-                  >
-                    Usar esta
-                  </Button>
-                )}
-              </div>
-
-              <div className="flex items-center justify-between gap-3">
-                <p className="text-micro text-ink-muted">
-                  Cada oleada busca más lejos que la anterior y suma candidatos nuevos: quien no contestó
-                  sigue con la oferta. El cambio queda en la bitácora de auditoría.
-                </p>
-                <Button
-                  variant="primary"
-                  icon={<Save className="size-3.5" />}
-                  loading={guardando}
-                  onClick={() => void guardar()}
-                >
-                  Guardar
-                </Button>
-              </div>
-            </div>
-          </motion.div>
-        ) : null}
-      </AnimatePresence>
-    </Card>
   );
 }
 

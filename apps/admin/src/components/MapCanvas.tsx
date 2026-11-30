@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { Point } from '@tax/shared';
 import {
   GeoJSONSource,
   Map as MapLibreMap,
@@ -8,10 +9,11 @@ import {
 import type { FeatureCollection } from 'geojson';
 import { User } from 'lucide-react';
 import type { Driver, Ride } from '@tax/shared';
-import { DRIVER_STATUS_LABEL, RIDE_STATUS_LABEL, RIDE_STATUS_TONE } from '@tax/shared';
+import { DRIVER_STATUS_LABEL, RIDE_STATUS_LABEL } from '@tax/shared';
 import { cn } from '@tax/ui';
 import { useLive } from '../live/store';
-import { PAIPA_CENTER, TILES_URL, buildStyle, readPalette, registerPmtiles, token } from '../map/style';
+import { CENTRO_DEL_MAPA, TILES_URL, buildStyle, readPalette, registerPmtiles, token } from '../map/style';
+import { colorDeLaCarrera, colorDelTaxi, rotulo } from '../map/taxis';
 import 'maplibre-gl/dist/maplibre-gl.css';
 
 /**
@@ -65,13 +67,47 @@ function iconoPersona(): ImageData {
   return ctx.getImageData(0, 0, lado, lado);
 }
 
-/** Disponible verde, en carrera azul, en pausa ámbar: lo mismo que en Flota. */
-const DRIVER_TONE: Record<Driver['status'], string> = {
-  AVAILABLE: 'positive',
-  ON_RIDE: 'progress',
-  PAUSED: 'warning',
-  OFF_SHIFT: 'neutral',
-};
+
+/*
+ * El taxi de cerca (29/11/2026): un óvalo del color de su estado con el número
+ * del móvil adentro, como se aprobó en el dibujo de Operación. Así el óvalo es
+ * el taxi y el círculo con la persona es el cliente: no se confunden.
+ *
+ * Es una píldora blanca en SDF; MapLibre la estira al ancho del número y la
+ * pinta con `icon-color`. De lejos siguen siendo puntos: cuarenta óvalos
+ * encimados no se leen.
+ */
+const ICONO_OVALO = 'ovalo';
+const OVALO = { ancho: 48, alto: 32, radio: 16 } as const;
+const ZOOM_DEL_OVALO = 13.2;
+
+function iconoOvalo(): ImageData {
+  const canvas = document.createElement('canvas');
+  canvas.width = OVALO.ancho;
+  canvas.height = OVALO.alto;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.roundRect(1, 1, OVALO.ancho - 2, OVALO.alto - 2, OVALO.radio - 1);
+  ctx.fill();
+  return ctx.getImageData(0, 0, OVALO.ancho, OVALO.alto);
+}
+
+/*
+ * El deslizamiento (27/11/2026). El teléfono reporta cada 2 s: pintado tal
+ * cual, el taxi salta de un punto al siguiente. Aquí cada punto recorre el
+ * tramo durante casi todo ese intervalo, así que se ve rodar. Un tramo
+ * larguísimo no es un taxi andando sino el GPS que se reubicó: ese salta.
+ */
+const DESLIZAMIENTO_MS = 1800;
+/** Lo que dura un cuadro del deslizamiento: 20 por segundo. */
+const CUADRO_MS = 50;
+const SALTO_MAXIMO_GRADOS = 0.005; // unos 500 m
+interface Tramo {
+  de: Point;
+  a: Point;
+  inicio: number;
+}
 
 /*
  * Pasajero a bordo (21/11/2026): con la carrera en curso, el cliente va en el
@@ -90,7 +126,11 @@ function aBordo(rides: Ride[], drivers: Driver[]): Map<string, { lat: number; ln
   return enCurso;
 }
 
-function driversToGeoJson(drivers: Driver[], ocultos: Set<string> = new Set()): FeatureCollection {
+function driversToGeoJson(
+  drivers: Driver[],
+  ocultos: Set<string> = new Set(),
+  carreraDe: Map<string, Ride['status']> = new Map(),
+): FeatureCollection {
   return {
     type: 'FeatureCollection',
     features: drivers
@@ -107,8 +147,9 @@ function driversToGeoJson(drivers: Driver[], ocultos: Set<string> = new Set()): 
           code: driver.code,
           name: driver.name,
           plate: driver.vehicle.plate,
+          rotulo: rotulo(driver),
           estado: DRIVER_STATUS_LABEL[driver.status],
-          color: toneColor(DRIVER_TONE[driver.status]),
+          color: colorDelTaxi(driver.status, carreraDe.get(driver.id)),
           enCarrera: driver.status === 'ON_RIDE',
           // Una posición vieja no sirve para prometer un ETA (§5.2): se
           // dibuja apagada para que el operador no cuente con ella.
@@ -145,20 +186,17 @@ function ridesToGeoJson(
           id: ride.id,
           code: ride.code,
           estado: RIDE_STATUS_LABEL[ride.status],
-          // El pin es el cliente, y el cliente por recoger va siempre en rojo
-          // (HU-UI-01): el rojo del mapa no se confunde con ningún conductor.
-          // Con el pasajero ya a bordo no queda nadie por recoger, así que el
-          // punto toma el verde de «En curso».
-          color:
-            ride.status === 'IN_PROGRESS'
-              ? toneColor(RIDE_STATUS_TONE.IN_PROGRESS)
-              : token('--danger-fill'),
+          // El círculo es el cliente y lleva el color del estado de su
+          // carrera (29/11/2026): naranja mientras se le busca taxi, azul
+          // con el taxi en camino, morado con el taxi en el lugar. Rojo solo
+          // si se quedó sin taxi, que es lo único que es una alerta.
+          color: colorDeLaCarrera(ride.status),
           // Lo que espera a alguien lleva halo; lo que ya está en marcha, no.
           esperando:
             ride.status === 'NOTIFIED' || ride.status === 'UNASSIGNED' || ride.status === 'PENDING',
           seleccionada: ride.id === selectedId,
           aBordo: enElTaxi.has(ride.id),
-          borde: enElTaxi.has(ride.id) ? toneColor(DRIVER_TONE.ON_RIDE) : token('--c-surface'),
+          borde: token('--c-surface'),
         },
       })),
   };
@@ -235,8 +273,10 @@ export function MapCanvas({ rides, selectedRideId, onSelectRide, className }: Ma
     const instance = new MapLibreMap({
       container: container.current,
       style: buildStyle(TILES_URL, palette),
-      center: PAIPA_CENTER,
-      zoom: 12.4,
+      center: CENTRO_DEL_MAPA,
+      // Abre sobre el casco urbano, con las calles a la vista (29/11/2026):
+      // desde más lejos los taxis eran puntos sin número.
+      zoom: 13.6,
       // El operador mira un plano, no un paisaje: sin inclinación ni giro se
       // lee más rápido y no queda torcido por un arrastre accidental.
       pitch: 0,
@@ -276,6 +316,17 @@ export function MapCanvas({ rides, selectedRideId, onSelectRide, className }: Ma
       if (!instance.hasImage(ICONO_PERSONA)) {
         instance.addImage(ICONO_PERSONA, iconoPersona(), { pixelRatio: ICONO_PIXEL_RATIO });
       }
+      if (!instance.hasImage(ICONO_OVALO)) {
+        const r = OVALO.radio;
+        instance.addImage(ICONO_OVALO, iconoOvalo(), {
+          pixelRatio: ICONO_PIXEL_RATIO,
+          sdf: true,
+          // Solo se estira el tramo recto: las puntas siguen redondas.
+          stretchX: [[r, OVALO.ancho - r]],
+          stretchY: [[r - 2, OVALO.alto - r + 2]],
+          content: [r - 6, 4, OVALO.ancho - r + 6, OVALO.alto - 4],
+        });
+      }
 
       instance.addLayer({
         id: 'zonas-relleno',
@@ -283,7 +334,7 @@ export function MapCanvas({ rides, selectedRideId, onSelectRide, className }: Ma
         source: 'zonas',
         paint: { 'fill-color': ['get', 'color'], 'fill-opacity': 0.06 },
       });
-      // Borde de 2 px: azul la zona urbana, verde las veredas y el lago.
+      // Borde de 2 px: dorado la zona urbana, verde las veredas y el lago.
       instance.addLayer({
         id: 'zonas-borde',
         type: 'line',
@@ -373,18 +424,49 @@ export function MapCanvas({ rides, selectedRideId, onSelectRide, className }: Ma
         type: 'circle',
         source: 'conductores',
         filter: ['get', 'enCarrera'],
-        paint: { 'circle-radius': 12, 'circle-color': ['get', 'color'], 'circle-opacity': 0.16 },
+        paint: { 'circle-radius': 14, 'circle-color': ['get', 'color'], 'circle-opacity': 0.18 },
       });
+      // Crecen con el acercamiento: de lejos no se tapan, de cerca se ven bien.
       instance.addLayer({
         id: 'conductores',
         type: 'circle',
         source: 'conductores',
         paint: {
-          'circle-radius': 5,
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, 4.5, 14, 9, 17, 12],
           'circle-color': ['get', 'color'],
-          'circle-opacity': ['case', ['get', 'vieja'], 0.4, 1],
+          // De cerca no se ve: lo tapa el óvalo, pero sigue recibiendo el ratón.
+          'circle-opacity': ['step', ['zoom'], ['case', ['get', 'vieja'], 0.4, 1], ZOOM_DEL_OVALO, 0],
           'circle-stroke-color': colors.surface,
           'circle-stroke-width': 2.5,
+          'circle-stroke-opacity': ['step', ['zoom'], ['case', ['get', 'vieja'], 0.6, 1], ZOOM_DEL_OVALO, 0],
+        },
+      });
+      // De cerca, el óvalo con el número del móvil adentro.
+      instance.addLayer({
+        id: 'conductores-rotulo',
+        type: 'symbol',
+        source: 'conductores',
+        minzoom: ZOOM_DEL_OVALO,
+        layout: {
+          'icon-image': ICONO_OVALO,
+          'icon-text-fit': 'both',
+          'icon-text-fit-padding': [2, 6, 2, 6],
+          'icon-allow-overlap': true,
+          'icon-ignore-placement': true,
+          'text-field': ['get', 'rotulo'],
+          'text-font': ['Noto Sans Regular'],
+          'text-size': ['interpolate', ['linear'], ['zoom'], ZOOM_DEL_OVALO, 11, 16, 14],
+          // Un taxi no desaparece porque haya otro al lado.
+          'text-allow-overlap': true,
+          'text-ignore-placement': true,
+        },
+        paint: {
+          'icon-color': ['get', 'color'],
+          'icon-halo-color': colors.surface,
+          'icon-halo-width': 1.5,
+          'icon-opacity': ['case', ['get', 'vieja'], 0.45, 1],
+          'text-color': '#ffffff',
+          'text-opacity': ['case', ['get', 'vieja'], 0.7, 1],
         },
       });
 
@@ -461,12 +543,11 @@ export function MapCanvas({ rides, selectedRideId, onSelectRide, className }: Ma
               ],
             ],
           },
-          // El borde puede ir en el verde de relleno; el nombre, que es
-          // texto, en el verde que se lee sobre el terreno.
+          // Las zonas son solo referencia: dorado, sin el verde de «disponible».
           properties: {
             name: zone.name,
-            color: toneColor(zone.kind === 'rural' ? 'positive' : 'info'),
-            texto: zone.kind === 'rural' ? token('--t-positive-ink') : toneColor('info'),
+            color: token('--brand-strong'),
+            texto: token('--t-info-ink'),
           },
         })),
     }),
@@ -477,30 +558,62 @@ export function MapCanvas({ rides, selectedRideId, onSelectRide, className }: Ma
     publish('zonas', zonesGeoJson);
   }, [zonesGeoJson, ready]);
 
-  // Las carreras en curso, con la posición en vivo del taxi que las lleva.
-  const enElTaxi = useMemo(() => aBordo(rides, drivers), [rides, drivers]);
+  /*
+   * Lo que se mueve —taxis, el cliente que va a bordo y la línea hacia la
+   * recogida— lo pinta una sola función, fuera de React: mientras algún taxi
+   * se desliza corre una vez por cuadro, y cuando todos llegan se detiene.
+   */
+  const datos = useRef({ rides, drivers, selectedRideId });
+  datos.current = { rides, drivers, selectedRideId };
+  const tramos = useRef(new Map<string, Tramo>());
+  const destinos = useRef(new Map<string, Point>());
+  const mostrados = useRef(new Map<string, Point>());
+  const cuadro = useRef(0);
+  const ultimoCuadro = useRef(0);
+  const hayRuta = useRef(false);
 
-  useEffect(() => {
+  /** Pinta un cuadro. Devuelve si algún taxi sigue en camino. */
+  const pintar = (ahora: number, todo: boolean): boolean => {
+    const { rides, drivers, selectedRideId } = datos.current;
+    let enCamino = false;
+
+    const visibles = drivers.map((driver) => {
+      if (!driver.position) return driver;
+      const tramo = tramos.current.get(driver.id);
+      if (!tramo) {
+        mostrados.current.set(driver.id, driver.position);
+        return driver;
+      }
+      const k = Math.min(1, (ahora - tramo.inicio) / DESLIZAMIENTO_MS);
+      const punto = {
+        lat: tramo.de.lat + (tramo.a.lat - tramo.de.lat) * k,
+        lng: tramo.de.lng + (tramo.a.lng - tramo.de.lng) * k,
+      };
+      mostrados.current.set(driver.id, punto);
+      if (k < 1) enCamino = true;
+      else tramos.current.delete(driver.id);
+      return { ...driver, position: punto };
+    });
+
+    // Las carreras en curso, con la posición en vivo del taxi que las lleva.
+    const enElTaxi = aBordo(rides, visibles);
     const llevanPasajero = new Set(
       rides.filter((r) => enElTaxi.has(r.id) && r.driverId).map((r) => r.driverId!),
     );
-    publish('conductores', driversToGeoJson(drivers, llevanPasajero));
-  }, [drivers, rides, enElTaxi, ready]);
+    const carreraDe = new Map(rides.filter((r) => r.driverId).map((r) => [r.driverId!, r.status]));
+    publish('conductores', driversToGeoJson(visibles, llevanPasajero, carreraDe));
+    // Los clientes solo se mueven si van a bordo: sin ninguno, no se repintan.
+    if (todo || enElTaxi.size > 0) publish('pines', ridesToGeoJson(rides, selectedRideId, enElTaxi));
 
-  useEffect(() => {
-    publish('pines', ridesToGeoJson(rides, selectedRideId, enElTaxi));
-  }, [rides, selectedRideId, enElTaxi, ready]);
-
-  /** Línea entre el conductor asignado y el punto de recogida. */
-  useEffect(() => {
+    /* Línea entre el conductor asignado y el punto de recogida. */
     const ride = rides.find((r) => r.id === selectedRideId);
-    const driver = ride?.driverId ? drivers.find((d) => d.id === ride.driverId) : undefined;
-
+    const driver = ride?.driverId ? visibles.find((d) => d.id === ride.driverId) : undefined;
     if (!ride?.pickup.point || ride.pickupSource === 'sin_ubicar' || !driver?.position) {
-      publish('ruta', EMPTY);
-      return;
+      if (todo || hayRuta.current) publish('ruta', EMPTY);
+      hayRuta.current = false;
+      return enCamino;
     }
-
+    hayRuta.current = true;
     publish('ruta', {
       type: 'FeatureCollection',
       features: [
@@ -513,13 +626,59 @@ export function MapCanvas({ rides, selectedRideId, onSelectRide, className }: Ma
               [ride.pickup.point.lng, ride.pickup.point.lat],
             ],
           },
-          // Yendo a recoger: azul hacia el punto. En curso: el recorrido desde
-          // la recogida hasta donde va el taxi, en el verde de «En curso».
-          properties: { color: ride.status === 'IN_PROGRESS' ? toneColor(RIDE_STATUS_TONE.IN_PROGRESS) : toneColor('info') },
+          // La línea lleva el color del estado de la carrera, como el taxi.
+          properties: { color: colorDeLaCarrera(ride.status) },
         },
       ],
     });
-  }, [rides, drivers, selectedRideId, ready]);
+    return enCamino;
+  };
+
+  useEffect(() => {
+    // Qué taxis cambiaron de sitio desde la última tanda: esos se deslizan.
+    const ahora = performance.now();
+    const vivos = new Set<string>();
+    for (const driver of drivers) {
+      if (!driver.position) continue;
+      vivos.add(driver.id);
+      const destino = destinos.current.get(driver.id);
+      if (destino && destino.lat === driver.position.lat && destino.lng === driver.position.lng) continue;
+      destinos.current.set(driver.id, driver.position);
+      const desde = mostrados.current.get(driver.id);
+      if (
+        !desde ||
+        Math.abs(desde.lat - driver.position.lat) > SALTO_MAXIMO_GRADOS ||
+        Math.abs(desde.lng - driver.position.lng) > SALTO_MAXIMO_GRADOS
+      ) {
+        tramos.current.delete(driver.id);
+      } else {
+        tramos.current.set(driver.id, { de: desde, a: driver.position, inicio: ahora });
+      }
+    }
+    for (const id of [...destinos.current.keys()]) {
+      if (vivos.has(id)) continue;
+      destinos.current.delete(id);
+      tramos.current.delete(id);
+      mostrados.current.delete(id);
+    }
+
+    const seguir = pintar(ahora, true);
+    if (seguir && cuadro.current === 0) {
+      const paso = (t: number) => {
+        // Con toda la flota moviéndose el bucle no para nunca: a 20 cuadros
+        // por segundo el taxi se ve igual de suave y el mapa trabaja un tercio.
+        if (t - ultimoCuadro.current < CUADRO_MS) {
+          cuadro.current = requestAnimationFrame(paso);
+          return;
+        }
+        ultimoCuadro.current = t;
+        cuadro.current = pintar(t, false) ? requestAnimationFrame(paso) : 0;
+      };
+      cuadro.current = requestAnimationFrame(paso);
+    }
+  }, [drivers, rides, selectedRideId, ready]);
+
+  useEffect(() => () => cancelAnimationFrame(cuadro.current), []);
 
   /* -------------------------------------------------------- animaciones --- */
 
@@ -580,7 +739,8 @@ export function MapCanvas({ rides, selectedRideId, onSelectRide, className }: Ma
     let frame = 0;
 
     const tick = (now: number) => {
-      if (now - last > 110) {
+      // Sin ruta a la vista no hay nada que animar: se ahorra el repintado.
+      if (hayRuta.current && now - last > 110) {
         last = now;
         step = (step + 1) % patterns.length;
         if (instance.getLayer('ruta')) {
@@ -642,8 +802,11 @@ export function MapCanvas({ rides, selectedRideId, onSelectRide, className }: Ma
 function Legend() {
   const items = [
     { dot: 'bg-legend-success', label: 'Disponible' },
-    { dot: 'bg-legend-brand', label: 'En carrera' },
     { dot: 'bg-legend-warning', label: 'En pausa' },
+    { dot: 'bg-[#FFA94D]', label: 'Buscando taxi' },
+    { dot: 'bg-legend-ride', label: 'En camino' },
+    { dot: 'bg-[#C99BEA]', label: 'En el lugar' },
+    { dot: 'bg-[#5CC3E0]', label: 'En curso' },
   ];
 
   return (
@@ -655,10 +818,14 @@ function Legend() {
         </span>
       ))}
       <span className="flex items-center gap-1.5 border-l border-on-ink-muted/40 pl-3 text-micro text-on-ink">
-        <span className="flex size-3.5 items-center justify-center rounded-full bg-legend-danger">
-          <User className="size-2.5 text-on-accent" strokeWidth={3} />
+        <span className="flex size-3.5 items-center justify-center rounded-full bg-on-ink">
+          <User className="size-2.5 text-ink" strokeWidth={3} />
         </span>
-        Cliente por recoger
+        Cliente, del color de su carrera
+      </span>
+      <span className="flex items-center gap-1.5 text-micro text-on-ink">
+        <span className="size-2 rounded-full bg-legend-danger" />
+        Sin taxi
       </span>
     </div>
   );

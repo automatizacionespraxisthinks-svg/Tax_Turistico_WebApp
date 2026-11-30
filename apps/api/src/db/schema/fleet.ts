@@ -1,3 +1,4 @@
+import type { Capacidad } from '@tax/shared';
 import { relations, sql } from 'drizzle-orm';
 import {
   boolean,
@@ -5,6 +6,7 @@ import {
   doublePrecision,
   index,
   integer,
+  jsonb,
   pgTable,
   text,
   timestamp,
@@ -38,6 +40,18 @@ export const drivers = pgTable(
     licenseExpiresOn: date('license_expires_on', { mode: 'string' }),
     /** Restricción de la licencia («Conducir con lentes»); nula si no tiene. */
     licenseRestriction: text('license_restriction'),
+    /**
+     * La ficha completa del conductor (29/11/2026). Todo opcional: se llena
+     * en la ficha o con la carga desde Excel. El número y la categoría de la
+     * licencia son datos del documento; lo que avisa y bloquea es la fecha.
+     */
+    licenseNumber: text('license_number'),
+    licenseCategory: text('license_category'),
+    address: text('address'),
+    birthDate: date('birth_date', { mode: 'string' }),
+    /** A quién llamar si le pasa algo en la calle. */
+    emergencyName: text('emergency_name'),
+    emergencyPhone: text('emergency_phone'),
     pinHash: text('pin_hash').notNull(),
     status: driverStatus('status').notNull().default('OFF_SHIFT'),
     active: boolean('active').notNull().default(true),
@@ -52,6 +66,18 @@ export const drivers = pgTable(
      * carreras de clientes que pagan así solo se les ofrecen a ellos.
      */
     aceptaPagoElectronico: boolean('acepta_pago_electronico').notNull().default(false),
+    /**
+     * Lo que este conductor tiene (27/11/2026): los medios de pago que
+     * recibe (`nequi`, `daviplata`, `llave`) y los servicios que presta
+     * (`mascotas`, `licorera`, `cables`). Una carrera que exige alguno solo
+     * se le ofrece a quien lo tiene. `acepta_pago_electronico` se mantiene
+     * al día con esta lista: es verdadero si recibe algún medio electrónico.
+     */
+    capacidades: text('capacidades')
+      .array()
+      .$type<Capacidad[]>()
+      .notNull()
+      .default(sql`'{}'::text[]`),
     /**
      * Suspensión por el reglamento interno: hasta cuándo no puede trabajar.
      *
@@ -71,6 +97,11 @@ export const drivers = pgTable(
      * código no se vuelve a asignar. No aparece en Flota ni puede entrar.
      */
     eliminadoAt: timestamp('eliminado_at', { withTimezone: true }),
+    /**
+     * Los campos adicionales que definió la oficina (`campos_extra`), por id
+     * del campo. Texto tal como se escribió; el tipo lo da el campo.
+     */
+    extra: jsonb('extra').$type<Record<string, string>>().notNull().default({}),
     /** Intentos fallidos seguidos; a los 5 se bloquea el acceso (§8.1). */
     failedAttempts: integer('failed_attempts').notNull().default(0),
     lockedUntil: timestamp('locked_until', { withTimezone: true }),
@@ -104,9 +135,23 @@ export const vehicles = pgTable(
     chassisNumber: text('chassis_number'),
     weightKg: integer('weight_kg'),
     registeredOn: date('registered_on', { mode: 'string' }),
+    /**
+     * Vencimientos del carro (26/11/2026): el SOAT y la revisión
+     * técnico-mecánica. Vienen del listado maestro y los mantiene la
+     * oficina; el panel avisa antes de que venzan.
+     */
+    soatExpiresOn: date('soat_expires_on', { mode: 'string' }),
+    rtoExpiresOn: date('rto_expires_on', { mode: 'string' }),
+    /** Los números del SOAT y de la técnico-mecánica: opcionales (29/11/2026). */
+    soatNumber: text('soat_number'),
+    rtoNumber: text('rto_number'),
+    /** Los campos adicionales que definió la oficina, por id del campo. */
+    extra: jsonb('extra').$type<Record<string, string>>().notNull().default({}),
     /** El propietario: a quién se llama por el taxi. La cédula va cifrada (§8.2). */
     ownerName: text('owner_name'),
     ownerDocumentEncrypted: text('owner_document_encrypted'),
+    /** El celular del propietario: opcional (29/11/2026). */
+    ownerPhone: text('owner_phone'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -125,6 +170,56 @@ export const vehicles = pgTable(
  * hace falta. Esto es lo que la oficina consulta para saber de quién es cada
  * móvil.
  */
+/**
+ * Campos adicionales de conductores y vehículos (26/11/2026).
+ *
+ * La oficina puede necesitar guardar un dato que el sistema no trae —la
+ * empresa afiliadora, el número de la tarjeta de operación—. En vez de pedir
+ * un cambio de programa por cada uno, los define aquí y aparecen en la ficha.
+ * El valor de cada conductor o vehículo vive en su columna `extra`.
+ *
+ * No se borran: se desactivan, y lo ya escrito se conserva por si vuelve.
+ */
+export const camposExtra = pgTable(
+  'campos_extra',
+  {
+    id: uuid('id').primaryKey(),
+    entidad: text('entidad').$type<'conductor' | 'vehiculo'>().notNull(),
+    nombre: text('nombre').notNull(),
+    tipo: text('tipo').$type<'texto' | 'numero' | 'fecha'>().notNull().default('texto'),
+    activo: boolean('activo').notNull().default(true),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('campos_extra_nombre_key').on(table.entidad, table.nombre)],
+);
+
+/**
+ * Las reglas de la flota que la empresa prende o apaga desde el panel
+ * (27/11/2026). Una sola fila.
+ *
+ * `bloquear_por_documentos`: con la licencia, el SOAT o la técnico-mecánica
+ * vencidos, el conductor no abre turno ni recibe carreras. Nace apagada: los
+ * datos de la carga inicial traen fechas viejas, y prenderla sin revisarlas
+ * dejaría por fuera a quien sí tiene los papeles al día.
+ */
+export const reglasDeFlota = pgTable('fleet_rules', {
+  id: integer('id').primaryKey().default(1),
+  bloquearPorDocumentos: boolean('bloquear_por_documentos').notNull().default(false),
+  /**
+   * Con cuántos días de anticipación se recuerda un vencimiento
+   * (29/11/2026). Antes era un solo plazo fijo de 15 días.
+   */
+  diasDeAviso: integer('dias_de_aviso')
+    .array()
+    .notNull()
+    .default(sql`'{30,15,7,1}'::integer[]`),
+  /** Si el recordatorio se le muestra al conductor en su aplicación. */
+  avisarAlConductor: boolean('avisar_al_conductor').notNull().default(true),
+  /** Si el recordatorio sale en la sección Documentos del panel. */
+  avisarALaOficina: boolean('avisar_a_la_oficina').notNull().default(true),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const vehicleDrivers = pgTable(
   'vehicle_drivers',
   {
@@ -236,6 +331,11 @@ export const driverDevices = pgTable(
     installId: text('install_id'),
     refreshTokenHash: text('refresh_token_hash').notNull(),
     pushSubscription: text('push_subscription'),
+    /**
+     * El número de versión de la app Android con que entró la última vez
+     * (29/11/2026). Nulo en la PWA y en las apps anteriores, que no lo mandan.
+     */
+    appVersion: integer('app_version'),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
     lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),

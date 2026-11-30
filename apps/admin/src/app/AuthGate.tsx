@@ -114,7 +114,7 @@ export function AuthGate({ children }: { children: (user: User) => ReactNode }) 
 
 /**
  * Marco común de las pantallas previas al panel, con la marca de la empresa:
- * la franja azul, verde y roja arriba de la pantalla y de la tarjeta, como la
+ * la franja amarilla, roja y verde arriba de la pantalla y de la tarjeta, como la
  * barra lateral y la PWA (HU-UI-01).
  */
 function Shell({ children, wide = false }: { children: ReactNode; wide?: boolean }) {
@@ -137,7 +137,7 @@ function Logo() {
   return (
     <img
       src={logo}
-      alt="Logo Tax Turístico"
+      alt="Logo Tax Turístico S.A."
       width={64}
       height={64}
       className="mb-5 size-16 rounded-full bg-surface shadow-sm"
@@ -213,7 +213,7 @@ function LoginScreen({ onSuccess }: { onSuccess: (user: User, password: string) 
       <div>
         <Logo />
         <h1 className="text-title font-semibold text-ink">Panel de oficina</h1>
-        <p className="mt-1 text-caption text-ink-muted">Tax Turístico · despacho de carreras</p>
+        <p className="mt-1 text-caption text-ink-muted">Tax Turístico S.A. · despacho de carreras</p>
       </div>
 
       <div className="space-y-4">
@@ -635,7 +635,7 @@ function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () => void 
     const url = URL.createObjectURL(new Blob([texto], { type: 'text/plain;charset=utf-8' }));
     const link = document.createElement('a');
     link.href = url;
-    link.download = 'codigos-respaldo-tax-turistico.txt';
+    link.download = 'codigos-respaldo-taxturistico.txt';
     link.click();
     URL.revokeObjectURL(url);
   };

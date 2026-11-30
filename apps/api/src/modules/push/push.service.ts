@@ -39,7 +39,9 @@ export class PushService implements OnModuleInit {
   onModuleInit(): void {
     const { VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT } = this.env;
 
-    if (!VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) {
+    // VAPID_SUBJECT lo exige loadEnv() cuando hay claves; se mira aquí solo
+    // para que el tipo lo sepa.
+    if (!VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY || !VAPID_SUBJECT) {
       this.logger.warn('Sin claves VAPID: los avisos irán solo por socket');
       return;
     }
@@ -133,6 +135,15 @@ export class PushService implements OnModuleInit {
    */
   async revokeOffer(driverId: string, rideId: string): Promise<void> {
     await this.send(driverId, { tipo: 'oferta_retirada', rideId }, 60);
+  }
+
+  /**
+   * Un aviso que no es una carrera (30/11/2026): «abre la aplicación para
+   * seguir en turno», «tu turno se cerró». `clave` hace de identificador:
+   * uno nuevo con la misma clave reemplaza al anterior en el teléfono.
+   */
+  async notifyAviso(driverId: string, aviso: { clave: string; titulo: string; cuerpo: string }): Promise<EstadoAviso> {
+    return this.send(driverId, { tipo: 'aviso', rideId: aviso.clave, titulo: aviso.titulo, cuerpo: aviso.cuerpo }, 600);
   }
 
   private async send(driverId: string, payload: Record<string, unknown>, ttl: number): Promise<EstadoAviso> {

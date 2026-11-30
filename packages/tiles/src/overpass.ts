@@ -32,11 +32,20 @@ const ENDPOINTS = [
  */
 const CACHE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../.cache');
 
-/** Paipa y sus veredas, con margen. */
+/**
+ * El municipio de Paipa entero, con margen (30/11/2026).
+ *
+ * Antes llegaba solo hasta 5,86 de latitud y -73,22 de longitud: casi la
+ * mitad del municipio —todo el norte, con Palermo, Peña Amarilla, Sabaneta,
+ * El Limonal, El Diamante o La Cruz— quedaba fuera del mapa, y una carrera
+ * allí se veía sobre un fondo vacío. Ahora sale del límite municipal de
+ * OpenStreetMap (relación 1308644: 5,659 a 6,004 y -73,241 a -73,052), con
+ * unos cientos de metros de margen y la salida a Duitama por el oriente.
+ */
 export const PAIPA_BBOX = {
-  minLat: 5.69,
-  minLng: -73.22,
-  maxLat: 5.86,
+  minLat: 5.65,
+  minLng: -73.25,
+  maxLat: 6.01,
   maxLng: -73.03,
 } as const;
 

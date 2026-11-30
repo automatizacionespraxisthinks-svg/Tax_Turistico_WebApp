@@ -13,6 +13,15 @@ const cambioRolSchema = rolSchema.partial().extend({ codigo });
 
 const claveDeRol = z.string().trim().min(1).max(40);
 
+/** Varios roles a la vez desde la tabla del panel, con un solo código. */
+const cambiosDeRolesSchema = z.object({
+  cambios: z
+    .array(z.object({ key: claveDeRol, permissions: rolSchema.shape.permissions }))
+    .min(1)
+    .max(30),
+  codigo,
+});
+
 /**
  * Roles y permisos desde el panel (RBAC, §8.1). Con «Gestionar roles».
  *
@@ -36,6 +45,15 @@ export class AdminRolesController {
     @Body(zodBody(nuevoRolSchema)) body: z.infer<typeof nuevoRolSchema>,
   ) {
     return this.roles.create(body, actorConPermisos(request));
+  }
+
+  @Patch()
+  @HttpCode(204)
+  async updateVarios(
+    @Req() request: FastifyRequest,
+    @Body(zodBody(cambiosDeRolesSchema)) body: z.infer<typeof cambiosDeRolesSchema>,
+  ) {
+    await this.roles.updateVarios(body.cambios, body.codigo, actorConPermisos(request));
   }
 
   @Patch(':key')

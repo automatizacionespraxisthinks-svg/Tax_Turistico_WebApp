@@ -19,6 +19,8 @@ export interface OfferPush {
   pickupReference?: string | null;
   /** Si el cliente paga con pago electrónico; ausente es efectivo. */
   pagoElectronico?: boolean;
+  medioPago?: 'efectivo' | 'nequi' | 'daviplata' | 'llave' | 'electronico' | null;
+  servicio?: 'mascotas' | 'licorera' | 'cables' | null;
   passengers: number;
   distanceKm: number;
   etaMinutes: number;
@@ -49,6 +51,8 @@ export interface DriverSocketHandlers {
    * otro conductor entró en este, o la oficina lo revocó (17/11/2026).
    */
   onSessionClosed: (motivo: string) => void;
+  /** Un aviso de la oficina, como «tu turno está por cerrarse» (30/11/2026). */
+  onAviso?: (aviso: { titulo: string; cuerpo: string }) => void;
   onConnectionChange: (connected: boolean) => void;
 }
 
@@ -90,6 +94,7 @@ export function connectDriverSocket(handlers: DriverSocketHandlers): () => void 
   socket.on('ride:changed', handlers.onRideChanged);
   socket.on('shift:closed', (event: { motivo: string }) => handlers.onShiftClosed(event.motivo));
   socket.on('session:closed', (event: { motivo: string }) => handlers.onSessionClosed(event.motivo));
+  socket.on('driver:aviso', (aviso: { titulo: string; cuerpo: string }) => handlers.onAviso?.(aviso));
 
   return () => {
     socket.removeAllListeners();

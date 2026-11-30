@@ -69,7 +69,7 @@ export function PlacasPermitidas({
               onClick={() => onElegir(v.plate)}
               className={cn(
                 'flex h-12 items-center gap-2 rounded-lg border px-3.5 font-mono text-lg font-semibold',
-                activa ? 'border-brand bg-brand text-on-accent' : 'border-line-strong bg-surface text-ink',
+                activa ? 'border-brand bg-brand text-on-brand' : 'border-line-strong bg-surface text-ink',
               )}
             >
               <CarFront className="size-5 shrink-0" />

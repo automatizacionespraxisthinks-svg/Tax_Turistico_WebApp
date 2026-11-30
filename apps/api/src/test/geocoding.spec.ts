@@ -56,8 +56,21 @@ function hacerRedis(almacen = new Map<string, string>(), hashes = new Map<string
   } as unknown as Redis;
 }
 
+/**
+ * Lo que contesta Google. Un resultado sin `formatted_address` la toma de la
+ * consulta, como hace Google cuando halla la puerta pedida: así cada prueba
+ * no tiene que repetir la dirección, y la comprobación de la vía que cruza
+ * (`diferenciaConLaPedida`) ve lo que vería en la realidad.
+ */
 function respuestaDeGoogle(cuerpo: unknown, ok = true) {
-  return vi.fn(async () => ({ ok, status: ok ? 200 : 500, json: async () => cuerpo })) as never;
+  return vi.fn(async (url: URL | string) => {
+    const pedida = new URL(String(url)).searchParams.get('address') ?? '';
+    const c = cuerpo as { results?: { formatted_address?: string }[] };
+    const conDireccion = c?.results
+      ? { ...c, results: c.results.map((r) => ({ ...r, formatted_address: r.formatted_address ?? pedida })) }
+      : cuerpo;
+    return { ok, status: ok ? 200 : 500, json: async () => conDireccion };
+  }) as never;
 }
 
 interface Extra {
@@ -65,10 +78,12 @@ interface Extra {
   partial_match?: boolean;
   /** La vía que Google dice haber encontrado («Carrera 19»). */
   ruta?: string;
+  /** La dirección que Google dice haber encontrado; sin ella, la pedida. */
+  direccion?: string;
 }
 
 const RESULTADO = (lat: number, lng: number, tipo = 'ROOFTOP', extra: Extra = {}) => ({
-  formatted_address: 'Cra. 12 A # 31B-14, Paipa, Boyacá, Colombia',
+  ...(extra.direccion ? { formatted_address: extra.direccion } : {}),
   types: extra.types ?? ['street_address'],
   ...(extra.partial_match ? { partial_match: true } : {}),
   ...(extra.ruta ? { address_components: [{ long_name: extra.ruta, short_name: extra.ruta, types: ['route'] }] } : {}),
@@ -171,6 +186,25 @@ describe('GeocodingService', () => {
     const servicio = new GeocodingService(hacerRedis(), hacerZonas());
 
     expect(await servicio.resolve('Kra 12 a # 31B-14')).not.toBeNull();
+  });
+
+  it('rechaza otra cuadra de la misma vía: el taxi iría cuatro cuadras más allá (caso real)', async () => {
+    globalThis.fetch = respuestaDeGoogle(
+      UN_RESULTADO(EN_EL_CENTRO.lat, EN_EL_CENTRO.lng, 'ROOFTOP', { ruta: 'Carrera 11a', direccion: 'Cra. 11a # 18-14, Paipa, Boyacá, Colombia' }),
+    );
+    const servicio = new GeocodingService(hacerRedis(), hacerZonas());
+
+    expect(await servicio.resolve('carrera 11a # 14-20')).toBeNull();
+  });
+
+  it('a Google le llega la dirección en palabras completas y sin el barrio', async () => {
+    const google = respuestaDeGoogle(UN_RESULTADO(EN_EL_CENTRO.lat, EN_EL_CENTRO.lng, 'ROOFTOP', { ruta: 'Carrera 11' }));
+    globalThis.fetch = google;
+    const servicio = new GeocodingService(hacerRedis(), hacerZonas());
+
+    expect(await servicio.resolve('Kra 11 N° 14-20, barrio Centro, apto 302')).not.toBeNull();
+    const url = new URL(String((google as unknown as { mock: { calls: unknown[][] } }).mock.calls[0]![0]));
+    expect(url.searchParams.get('address')).toBe('carrera 11 # 14-20, Paipa, Boyacá, Colombia');
   });
 
   it('acepta un sitio con nombre aunque no tenga nomenclatura', async () => {
@@ -385,7 +419,9 @@ describe('GeocodingService', () => {
    * se rechazaba aunque era Paipa.
    */
   describe('cobertura', () => {
-    const EN_EL_HUECO = { lat: 5.754511833190918, lng: -73.1090087890625 };
+    // Fuera del límite de OpenStreetMap pero dentro del rectángulo de las zonas:
+    // ahí decide Google.
+    const EN_EL_HUECO = { lat: 5.815, lng: -73.17 };
     const MUNICIPIO = (nombre: string) => ({
       status: 'OK',
       results: [
@@ -405,6 +441,48 @@ describe('GeocodingService', () => {
 
       expect(await servicio.cobertura(EN_EL_CENTRO)).toMatchObject({ dentro: true, como: 'zona' });
       expect(llamadas).not.toHaveBeenCalled();
+    });
+
+    it('una zona que se sale del municipio no basta: fuera del límite decide Google (30/11/2026)', async () => {
+      // La zona dice que sí (como la vieja «Vereda Toibita», que caía en Sotaquirá).
+      const llamadas = respuestaDeGoogle(MUNICIPIO('Sotaquirá'));
+      globalThis.fetch = llamadas;
+      const servicio = new GeocodingService(hacerRedis(), hacerZonas());
+
+      expect(await servicio.cobertura({ lat: 5.815, lng: -73.17 })).toMatchObject({ dentro: false, como: 'google', municipio: 'Sotaquirá' });
+      expect(llamadas).toHaveBeenCalledTimes(1);
+    });
+
+    it('las veredas del norte de Paipa entran sin preguntarle a Google', async () => {
+      const llamadas = respuestaDeGoogle(MUNICIPIO('Paipa'));
+      globalThis.fetch = llamadas;
+      const servicio = new GeocodingService(hacerRedis(), hacerZonas({ clasifica: false }));
+
+      // Palermo, Peña Amarilla y El Diamante, según OpenStreetMap: sin zona dibujada.
+      for (const punto of [
+        { lat: 5.898, lng: -73.19245 },
+        { lat: 5.87521, lng: -73.14601 },
+        { lat: 5.991, lng: -73.18403 },
+      ]) {
+        expect(await servicio.cobertura(punto)).toMatchObject({ dentro: true, como: 'limite' });
+      }
+      expect(llamadas).not.toHaveBeenCalled();
+    });
+
+    it('fuera de las zonas pero dentro del límite de Paipa entra sin preguntarle a Google', async () => {
+      const llamadas = respuestaDeGoogle(MUNICIPIO('Paipa'));
+      globalThis.fetch = llamadas;
+      const servicio = new GeocodingService(hacerRedis(), hacerZonas({ clasifica: false }));
+
+      // La plaza de Paipa, sin ninguna zona que la contenga.
+      expect(await servicio.cobertura({ lat: 5.78028, lng: -73.11402 })).toEqual({
+        dentro: true,
+        como: 'limite',
+        municipio: 'Paipa',
+      });
+      // Duitama, al nororiente: fuera del límite, así que ahí sí decide Google.
+      await servicio.cobertura({ lat: 5.8267, lng: -73.0341 });
+      expect(llamadas).toHaveBeenCalledTimes(1);
     });
 
     it('fuera de las zonas entra si Google dice Paipa', async () => {
@@ -453,7 +531,7 @@ describe('GeocodingService', () => {
    * saber el municipio y las pruebas de la clave ni se contaban.
    */
   describe('uso de Google', () => {
-    const PAIPA = {
+    const EN_PAIPA = {
       status: 'OK',
       results: [
         {
@@ -470,9 +548,9 @@ describe('GeocodingService', () => {
       globalThis.fetch = respuestaDeGoogle(UN_RESULTADO(EN_EL_CENTRO.lat, EN_EL_CENTRO.lng));
       await servicio.resolve('Carrera 21 # 24-18');
       await servicio.probar();
-      globalThis.fetch = respuestaDeGoogle(PAIPA);
-      await servicio.cobertura({ lat: 5.7545, lng: -73.109 });
-      await servicio.cobertura({ lat: 5.7545, lng: -73.109 }); // de la caché: no se paga
+      globalThis.fetch = respuestaDeGoogle(EN_PAIPA);
+      await servicio.cobertura({ lat: 5.815, lng: -73.17 });
+      await servicio.cobertura({ lat: 5.815, lng: -73.17 }); // de la caché: no se paga
 
       const { hoy, mes, historial, persistente } = await servicio.estado();
       expect(persistente).toBe(true);

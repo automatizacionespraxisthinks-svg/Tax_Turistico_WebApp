@@ -150,7 +150,7 @@ export function CambiosDelCelular({
               'flex h-16 w-full items-center justify-center gap-2 rounded-lg text-xl font-bold',
               enviando || (hoja === 'carro' && !placaValida)
                 ? 'cursor-not-allowed border border-line bg-surface-sunk text-ink-muted'
-                : 'bg-brand text-on-accent',
+                : 'bg-brand text-on-brand',
             )}
           >
             {hoja === 'carro' ? <CarFront className="size-6" /> : <UsersRound className="size-6" />}

@@ -27,7 +27,7 @@ export const METAS = {
 export const MAX_DIAS_INFORME = 93;
 
 /** Paipa. Colombia no cambia de hora en el año, pero mejor no suponerlo. */
-export const ZONA_HORARIA_PAIPA = 'America/Bogota';
+export const ZONA_HORARIA_LOCAL = 'America/Bogota';
 
 export const PERIODOS_RAPIDOS = ['hoy', 'ayer', '7d', '30d', 'mes', 'mes_pasado'] as const;
 export type PeriodoRapido = (typeof PERIODOS_RAPIDOS)[number];
@@ -44,19 +44,19 @@ export const ETIQUETA_PERIODO: Record<PeriodoRapido, string> = {
 /* ----------------------------------------------------------------- fechas --- */
 
 const formatoDia = new Intl.DateTimeFormat('en-CA', {
-  timeZone: ZONA_HORARIA_PAIPA,
+  timeZone: ZONA_HORARIA_LOCAL,
   year: 'numeric',
   month: '2-digit',
   day: '2-digit',
 });
 
 /** El día de hoy en Paipa: `2026-10-28`. */
-export function hoyEnPaipa(ahora = new Date()): string {
+export function hoyLocal(ahora = new Date()): string {
   return formatoDia.format(ahora);
 }
 
 /** El día en Paipa de un instante cualquiera. */
-export function diaEnPaipa(instante: Date): string {
+export function diaLocal(instante: Date): string {
   return formatoDia.format(instante);
 }
 
@@ -76,7 +76,7 @@ export function fechasDelRango(desde: string, hasta: string): string[] {
   return Array.from({ length: Math.max(0, diasDelRango(desde, hasta)) }, (_, i) => sumarDias(desde, i));
 }
 
-export function rangoDePeriodo(periodo: PeriodoRapido, hoy = hoyEnPaipa()): { desde: string; hasta: string } {
+export function rangoDePeriodo(periodo: PeriodoRapido, hoy = hoyLocal()): { desde: string; hasta: string } {
   const primeroDelMes = `${hoy.slice(0, 7)}-01`;
   switch (periodo) {
     case 'hoy':
@@ -97,7 +97,7 @@ export function rangoDePeriodo(periodo: PeriodoRapido, hoy = hoyEnPaipa()): { de
 }
 
 /** El periodo rápido que corresponde a un rango, si alguno coincide. */
-export function periodoDelRango(desde: string, hasta: string, hoy = hoyEnPaipa()): PeriodoRapido | null {
+export function periodoDelRango(desde: string, hasta: string, hoy = hoyLocal()): PeriodoRapido | null {
   return (
     PERIODOS_RAPIDOS.find((p) => {
       const r = rangoDePeriodo(p, hoy);
@@ -248,9 +248,15 @@ export interface TableroInforme {
   }[];
   porHora: { hora: string; urbano: number; rural: number; total: number }[];
   /** Carreras por día de la semana (lunes primero) y hora: dónde están los picos. */
-  calor: { dias: string[]; valores: number[][] };
-  porZona: { zona: string; tipo: string; carreras: number; finalizadas: number; canceladas: number }[];
+  /** `sinTaxi` (29/11/2026): las que se quedaron sin taxi en cada casilla; ausente con una API vieja. */
+  calor: { dias: string[]; valores: number[][]; sinTaxi?: number[][] };
+  porZona: { zona: string; tipo: string; carreras: number; finalizadas: number; canceladas: number; sinTaxi?: number }[];
   porLinea: { linea: string; carreras: number; finalizadas: number; sinIntervencion: number | null }[];
+  /* Del 29/11/2026; ausentes si la API no se ha actualizado. */
+  porMedioDePago?: { medio: string; carreras: number; finalizadas: number; sinTaxi: number }[];
+  porServicio?: { servicio: string; carreras: number; finalizadas: number; sinTaxi: number }[];
+  /** A qué horas se quedaron carreras sin taxi: 24 cuentas, de las 0 a las 23. */
+  sinTaxiPorHora?: number[];
   /** Por quién canceló (cliente, oficina, conductor) y por motivo. */
   cancelaciones: { quien: string; motivo: string; carreras: number }[];
   /** Todos los conductores, con los mismos filtros salvo el de conductor. */
@@ -274,4 +280,88 @@ export interface OpcionesDeInforme {
   zonas: { id: string; nombre: string; tipo: 'urbano' | 'rural' }[];
   conductores: { id: string; codigo: string; nombre: string; esPrueba: boolean; activo: boolean }[];
   lineas: string[];
+}
+
+/* ------------------------------------------------------------ operadoras --- */
+
+/**
+ * La sección Operadoras (28/11/2026): qué hizo cada persona de la oficina.
+ *
+ * Solo lleva el periodo y si se cuentan las pruebas: aquí no se filtra por
+ * sector ni por conductor, se compara a las personas entre sí.
+ */
+export const filtrosDeOperadorasSchema = z
+  .object({ desde: fecha, hasta: fecha, sinPruebas: siNo.default(true) })
+  .refine((f) => f.desde <= f.hasta, { message: 'El periodo termina antes de empezar', path: ['hasta'] })
+  .refine((f) => diasDelRango(f.desde, f.hasta) <= MAX_DIAS_INFORME, {
+    message: `El periodo puede tener hasta ${MAX_DIAS_INFORME} días`,
+    path: ['desde'],
+  });
+export type FiltrosDeOperadoras = z.infer<typeof filtrosDeOperadorasSchema>;
+
+/** Lo que pasó con un grupo de carreras: suma siempre `creadas`. */
+export interface DestinoDeCarreras {
+  creadas: number;
+  terminadas: number;
+  /** Las canceló el cliente, la oficina o el conductor. */
+  canceladas: number;
+  /** Se quedaron sin taxi: siguen sin asignar o el sistema las cerró por eso. */
+  sinTaxi: number;
+  /** Todavía en curso. */
+  abiertas: number;
+}
+
+export interface FilaOperadora extends DestinoDeCarreras {
+  id: string;
+  nombre: string;
+  /** Con lo que entra al panel. */
+  usuario: string;
+  rol: string;
+  activo: boolean;
+  /** Tiene el panel abierto en este momento. */
+  enLinea: boolean;
+  /** Carreras que le puso a un conductor a mano, las haya creado quien las haya creado. */
+  asignacionesManuales: number;
+  /** Veces que pulsó «Relanzar» en una carrera sin asignar. */
+  relanzamientos: number;
+  /** Carreras que canceló en nombre de la oficina. */
+  cancelacionesHechas: number;
+  /** Mediana, en segundos, de registrar la carrera a que un conductor la acepte. */
+  asignacionP50: number | null;
+  /** Días del periodo en que registró al menos una carrera. */
+  diasConCarreras: number;
+  /** Lo último que hizo en el periodo (ISO), o nulo si no hizo nada. */
+  ultimaActividad: string | null;
+  /** Carreras registradas por hora del día, de 0 a 23. */
+  porHora: number[];
+  /** Carreras registradas por día, en el orden de `fechas`. */
+  porDia: number[];
+}
+
+export interface TableroOperadoras {
+  periodo: { desde: string; hasta: string; dias: number };
+  /** Cada día del periodo, en orden. */
+  fechas: string[];
+  /** Todo lo que registró la oficina, sumadas las operadoras. */
+  oficina: DestinoDeCarreras & {
+    asignacionesManuales: number;
+    relanzamientos: number;
+    cancelacionesHechas: number;
+    porHora: number[];
+    horaPico: { hora: number; carreras: number } | null;
+  };
+  /** Lo que entró por WhatsApp en el mismo periodo, para comparar. */
+  asistente: DestinoDeCarreras;
+  operadoras: FilaOperadora[];
+}
+
+/** Una carrera en la lista de las últimas que registró una operadora. */
+export interface CarreraDeOperadora {
+  id: string;
+  codigo: string;
+  creada: string;
+  recogida: string;
+  estado: string;
+  conductor: string | null;
+  placa: string | null;
 }

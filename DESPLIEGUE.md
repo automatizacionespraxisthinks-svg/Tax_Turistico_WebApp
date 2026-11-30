@@ -228,9 +228,6 @@ VAPID_SUBJECT=mailto:soporte@TUDOMINIO
 
 GOOGLE_GEOCODING_API_KEY=...
 
-# Solo mientras se prueba: ver la nota de abajo.
-OLEADA_FINAL_A_TODOS=true
-
 # Monitor de las líneas de WhatsApp: ver la nota de abajo.
 WAHA_URL=http://NOMBRE-DEL-SERVICIO-WAHA:3000
 WAHA_API_KEY=...
@@ -278,12 +275,21 @@ Tres cosas que se equivocan siempre:
 - **`PUBLIC_ORIGINS`** sin barra final y con `https://`. Si no coincide
   exactamente con lo que el navegador manda, el panel recibe un error de CORS
   y no carga.
-- **`OLEADA_FINAL_A_TODOS`** añade, tras la tercera oleada, una ronda que
-  avisa a **todos** los conductores disponibles sin mirar distancia, tipo de
-  vehículo ni antigüedad del GPS, y mantiene la oferta a los de las tres
-  oleadas que no contestaron. La empresa la quiere siempre (3/11/2026), así
-  que viene encendida; `false` la apaga y la carrera queda sin asignar al
-  vencer la tercera. Un conductor en pausa no la recibe, y quien rechazó la
+- **`OLEADA_FINAL_A_TODOS` ya no existe** (26/11/2026). Era una ronda de prueba
+  que avisaba a toda la flota y hacía cruzar la ciudad. Si sigue puesta en el
+  entorno, la API la ignora; se puede borrar.
+- **Despacho por cercanía** (26/11/2026). No depende de la zona ni de
+  variables de entorno: se ajusta en el panel, en *Zonas → Despacho por
+  cercanía*, y se guarda en la tabla `dispatch_settings` (la crea la
+  migración 0029; vacía, valen los valores de fábrica). Tres rondas avisan a
+  **todos** los taxis disponibles a 1 km, luego hasta 2 km y luego hasta 3 km,
+  y se la lleva el primero que acepta. Si en las tres no hubo ningún taxi a
+  quien avisar —una vereda, la madrugada—, se avisa a los más cercanos que
+  haya (hasta 3, a una distancia parecida a la del primero, y en cada
+  reintento se suman los siguientes), hasta 40 km; si sí hubo y nadie aceptó,
+  la carrera se relanza cerca. Un taxi que lleva más de 30 minutos sin
+  reportar su ubicación no recibe ofertas.
+  Los barrios y las veredas solo sirven para las estadísticas. Un conductor en pausa no la recibe, y quien rechazó la
   carrera tampoco.
 - **`GOOGLE_GEOCODING_API_KEY`** convierte las direcciones que el cliente
   escribe por WhatsApp en coordenadas. Necesita la API de Geocoding
@@ -425,7 +431,7 @@ contenedor `tax-api` en Dokploy:
 node dist/cli/sembrar-produccion.js
 ```
 
-Crea las 7 zonas de Paipa con su factor de tortuosidad y sus oleadas. Es
+Crea la zona provisional de Paipa (el casco urbano, «Centro») con su factor de tortuosidad y sus oleadas. Es
 idempotente: repetirlo no duplica nada. Ya no siembra tarifas: el sistema no
 maneja precios.
 
@@ -765,3 +771,59 @@ cópialo directo a las credenciales de n8n.
   `--frozen-lockfile` del Dockerfile rechaza el despliegue.
 - **Borra `apps/api/.env.produccion.local`** de tu máquina cuando los secretos
   estén en Dokploy y en el gestor de contraseñas de la empresa.
+
+## 5. Respaldo diario de la base
+
+Los snapshots del proveedor viven en el mismo sitio que el servidor: si se
+pierde la cuenta o la máquina, se pierden con ella. `scripts/respaldo.sh`
+saca una copia completa, comprueba que se puede leer, la cifra y la sube a
+un almacenamiento fuera del servidor.
+
+1. Instalar en el VPS `rclone` y `gpg`, y configurar un destino de rclone
+   (`rclone config`) en otro proveedor: Backblaze B2, Cloudflare R2 o
+   similar.
+2. Guardar las variables en un archivo que solo lea root, por ejemplo
+   `/etc/taxturistico-respaldo.env`:
+
+   ```
+   DATABASE_URL=postgres://usuario:clave@127.0.0.1:5432/base
+   RESPALDO_DIR=/var/respaldos/taxturistico
+   RESPALDO_REMOTO=b2:taxturistico-respaldos
+   RESPALDO_CLAVE=una-frase-larga-guardada-fuera-del-servidor
+   PG_DUMP=docker exec -i <contenedor-de-postgres> pg_dump
+   PG_RESTORE=docker exec -i <contenedor-de-postgres> pg_restore
+   ```
+
+3. Programarlo de madrugada (`crontab -e` de root), después de la purga de
+   posiciones de las 4:00:
+
+   ```
+   30 4 * * * set -a; . /etc/taxturistico-respaldo.env; set +a; /ruta/al/repo/scripts/respaldo.sh >> /var/log/taxturistico-respaldo.log 2>&1
+   ```
+
+4. **Probar la restauración una vez**, en una base vacía, antes de fiarse:
+
+   ```
+   gpg -d taxturistico-AAAAMMDD-HHMM.dump.gpg > copia.dump
+   pg_restore --no-owner -d postgres://.../base_de_prueba copia.dump
+   ```
+
+La frase de `RESPALDO_CLAVE` tiene que estar guardada también fuera del
+servidor: sin ella las copias cifradas no se pueden abrir.
+
+Comprobado en desarrollo: la copia, la lectura y la restauración en una base
+vacía (mismos conductores, carreras y posiciones). El cifrado con gpg y la
+subida con rclone no se han probado aquí.
+
+## 6. La app Android del conductor
+
+- Firma y publicación de versiones: `apps/conductor-android/README.md`.
+- En el entorno de la API (`tax-api`), al publicar un APK:
+
+  ```
+  APP_ANDROID_VERSION_CODE=3
+  APP_ANDROID_VERSION_NAME=0.3.0
+  APP_ANDROID_URL=https://conductor.tu-dominio/taxturistico-conductor.apk
+  ```
+
+  En producción el enlace tiene que ser HTTPS o la API no arranca.

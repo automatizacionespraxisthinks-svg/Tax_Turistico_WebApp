@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Colores de packages/ui/src/styles/tokens.css: tinta #1F1A17 y
+         azul #0070B2. -->
+    <style name="Theme.TaxTuristico" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#1F1A17</item>
+        <item name="android:navigationBarColor">#1F1A17</item>
+        <item name="android:windowBackground">@android:color/white</item>
+    </style>
+</resources>

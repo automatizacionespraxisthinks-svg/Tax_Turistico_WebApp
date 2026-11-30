@@ -1,11 +1,16 @@
+import { ZONA_HORARIA_LOCAL, conductorPuede, porQueNoPuede, resumenDeExigencias, sancionPorCancelar } from '@tax/shared';
+
+/** «3:45 p. m.», en hora de Paipa. */
+const horaLocal = (cuando: Date) =>
+  new Intl.DateTimeFormat('es-CO', { timeZone: ZONA_HORARIA_LOCAL, hour: 'numeric', minute: '2-digit' }).format(cuando);
 import { Inject, Injectable, Logger, forwardRef } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import type { Queue } from 'bullmq';
 import { and, eq, gt, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { uuidv7 } from 'uuidv7';
-import { DB, type Database } from '../../db/db.module';
+import { DB, type Database, type Tx } from '../../db/db.module';
 import { AuditService } from '../audit/audit.service';
-import { driverShifts, drivers, rideDriverCancellations, rideOffers, rideStatusHistory, rides, vehicles } from '../../db/schema';
+import { driverPositions, driverShifts, drivers, rideDriverCancellations, rideOffers, rideStatusHistory, rides, vehicles } from '../../db/schema';
 import { AppError } from '../../common/problem';
 import { isUniqueViolation } from '../../common/pg-errors';
 import { OutboxService } from '../integrations/outbox.service';
@@ -15,7 +20,9 @@ import { RidesService, type Actor } from '../rides/rides.service';
 import { RealtimeGateway } from '../../realtime/realtime.gateway';
 import { PushService, type EstadoAviso } from '../push/push.service';
 import { loadEnv } from '../../config/env';
-import { OLEADA_A_TODOS, finDeSuspension, sigueSuspendido, type Oleada, type WaveLogEntry } from '@tax/shared';
+import { REDIS, redisKeys } from '../../redis/redis.module';
+import type { Redis } from 'ioredis';
+import { OLEADA_A_TODOS, TODOS_EN_EL_RANGO, finDeSuspension, sigueSuspendido, type Oleada, type WaveLogEntry } from '@tax/shared';
 
 export const DISPATCH_QUEUE = 'dispatch';
 export const WAVE_TIMEOUT_JOB = 'wave-timeout';
@@ -75,6 +82,21 @@ const MARGEN_OFERTA_MS = 5_000;
  * La pieza crítica es `accept`: la exclusividad la decide la base de datos en
  * una sola sentencia, nunca la aplicación comparando en memoria.
  */
+/**
+ * El índice parcial `one_active_ride_per_driver` es el respaldo estructural de
+ * §5.1: si el conductor ya tiene una carrera activa —una que se quedó colgada
+ * tras una caída, por ejemplo—, la base rechaza la asignación aunque la
+ * sentencia condicional sí hubiera encontrado esta carrera en Notificada.
+ * Sin esta traducción, el conductor recibe un 500 opaco en mitad de la calle
+ * en vez de saber que debe cerrar la carrera anterior.
+ */
+function traducirConductorOcupado(error: unknown): never {
+  if (isUniqueViolation(error, 'one_active_ride_per_driver')) {
+    throw new AppError('DRIVER_BUSY', 'Ya tienes una carrera activa. Termínala o llama a la oficina.');
+  }
+  throw error;
+}
+
 @Injectable()
 export class DispatchService {
   private readonly logger = new Logger(DispatchService.name);
@@ -91,6 +113,7 @@ export class DispatchService {
     private readonly push: PushService,
     @Inject(forwardRef(() => RidesService))
     private readonly ridesService: RidesService,
+    @Inject(REDIS) private readonly redis: Redis,
   ) {}
 
   /* ----------------------------------------------------------- oleadas */
@@ -113,8 +136,8 @@ export class DispatchService {
       return;
     }
 
-    // La zona no hace falta: un punto de Paipa sin polígono se despacha con
-    // las oleadas por defecto (ver `ZonesService.waveConfig`).
+    // La zona no hace falta: el despacho es por cercanía, con los mismos
+    // ajustes para toda la ciudad (ver `ZonesService.ajustesDespacho`).
     if (!ride.pickupLat || !ride.pickupLng) {
       throw new AppError('MISSING_LOCATION', 'La carrera no tiene punto de recogida');
     }
@@ -136,13 +159,19 @@ export class DispatchService {
     }
 
     const pickup = { lat: ride.pickupLat, lng: ride.pickupLng };
-    const aTodos = wave === OLEADA_A_TODOS;
-    // La ronda a todos usa el tiempo de la tercera: no tiene configuracion
-    // propia por zona porque es una herramienta de prueba, no una oleada mas.
-    const config = this.zones.waveConfig(ride.zoneId, aTodos ? 3 : wave);
+    // La cuarta ronda es «los más cercanos que haya»: no había nadie dentro
+    // del tope. Ver `Oleada` en @tax/shared.
+    const masCercanos = wave === OLEADA_A_TODOS;
+    const ajustes = this.zones.ajustesDespacho();
+    // La cuarta usa el tiempo de la tercera: no tiene configuración propia.
+    // Las veredas tienen sus propias rondas, más amplias (30/11/2026).
+    const rural = this.zones.esRural(ride.zoneId);
+    const config = this.zones.waveConfig(masCercanos ? 3 : wave, rural);
+    // Tope de seguridad para todas las rondas: de quien lleva más que esto
+    // sin reportar posición no se sabe dónde está.
+    const topeDePosicionSeg = ajustes.posicionMaximaMin * 60;
 
     let candidates;
-    let sinGps: number | undefined;
 
     /*
      * Los nuevos de esta oleada son quienes todavía no la recibieron en este
@@ -168,10 +197,33 @@ export class DispatchService {
       .where(eq(rideDriverCancellations.rideId, rideId));
     const excluidos = [...alreadyOffered, ...laSoltaron].map((row) => row.driverId);
 
-    if (aTodos) {
-      const todos = await this.fleet.findAllAvailable(pickup, excluidos, ride.pagoElectronico);
-      candidates = todos.candidates;
-      sinGps = todos.sinGps;
+    if (masCercanos) {
+      /*
+       * Sin tope de ronda, pero no a cualquiera (26/11/2026):
+       *
+       *  - solo a los que están a una distancia parecida a la del más
+       *    cercano —hasta `margenKm` más lejos que él—: con los tres más
+       *    cercanos a 3, 4 y 12 km, el de 12 podía aceptar primero y cruzar
+       *    la ciudad;
+       *  - y en cada reintento el margen y el cupo crecen. Antes, si los
+       *    tres más cercanos no contestaban, cada reintento volvía a avisar
+       *    a los mismos tres y el cuarto nunca se enteraba.
+       */
+      const vuelta = (ride.waveLog ?? []).filter((e) => e.wave === OLEADA_A_TODOS).length + 1;
+      const disponibles = await this.fleet.findCandidates(
+        pickup,
+        ajustes.lejanos.hastaKm,
+        ride.vehicleType,
+        TODOS_EN_EL_RANGO,
+        excluidos,
+        { medioPago: ride.medioPago, servicio: ride.servicio },
+        topeDePosicionSeg,
+      );
+      const porDistancia = [...disponibles].sort((a, b) => a.distanceKm - b.distanceKm);
+      const tope = (porDistancia[0]?.distanceKm ?? 0) + ajustes.lejanos.margenKm * vuelta;
+      candidates = porDistancia
+        .filter((c) => c.distanceKm <= tope)
+        .slice(0, ajustes.lejanos.candidatos * vuelta);
     } else {
       candidates = await this.fleet.findCandidates(
         pickup,
@@ -179,9 +231,12 @@ export class DispatchService {
         ride.vehicleType,
         config.candidates,
         excluidos,
-        // Coexiste con las zonas: el radio y el tiempo de cada oleada son los
-        // de siempre, solo que entre los que reciben pagos electrónicos.
-        ride.pagoElectronico,
+        // Solo entre los que reciben ese medio de pago y prestan ese servicio.
+        { medioPago: ride.medioPago, servicio: ride.servicio },
+        // La ronda 1 es para quien está de verdad a pocas cuadras: quien
+        // lleva demasiado sin reportar posición entra desde la 2. En las
+        // demás vale el tope de seguridad.
+        wave === 1 ? Math.min(this.env.POSITION_OLEADA1_MAX_AGE_SECONDS, topeDePosicionSeg) : topeDePosicionSeg,
       );
     }
 
@@ -223,11 +278,13 @@ export class DispatchService {
         intento,
         startedAt: new Date().toISOString(),
         expiresAt: null,
-        radiusKm: aTodos ? null : config.radiusKm,
+        radiusKm: masCercanos ? null : config.radiusKm,
         candidates: 0,
-        ...(sinGps !== undefined ? { sinGps } : {}),
+        ...(masCercanos ? { masCercanos: true } : {}),
       });
-      await this.escalate(rideId, wave);
+      // Directo, sin el cerrojo de `escalate`: o es la oleada 1 de un
+      // intento nuevo, o ya se está dentro del paso que lo tomó.
+      await this.escalarReservado(rideId, wave);
       return;
     }
 
@@ -298,13 +355,40 @@ export class DispatchService {
 
     // La primera oleada es la que mueve la carrera a Notificada; las
     // siguientes solo cambian el número de oleada.
+    const retirarLasNuevas = async () => {
+      if (candidates.length === 0) return;
+      await this.db
+        .update(rideOffers)
+        .set({ response: 'revoked', revokedAt: new Date() })
+        .where(and(inArray(rideOffers.id, [...idOferta.values()]), eq(rideOffers.response, 'pending')));
+    };
     if (ride.status !== 'NOTIFIED') {
-      await this.ridesService.transition(rideId, 'NOTIFIED', SYSTEM, {
-        note: `Oleada ${wave}`,
-        patch: { wave },
-      });
+      try {
+        await this.ridesService.transition(rideId, 'NOTIFIED', SYSTEM, {
+          note: `Oleada ${wave}`,
+          patch: { wave },
+        });
+      } catch (error) {
+        // La cancelaron o la asignaron a mano mientras salía la oleada.
+        await retirarLasNuevas();
+        throw error;
+      }
     } else {
-      await this.db.update(rides).set({ wave }).where(eq(rides.id, rideId));
+      /*
+       * Solo si sigue Notificada (25/11/2026). Entre leer la carrera arriba y
+       * llegar aquí, alguien pudo aceptarla: entonces las ofertas recién
+       * creadas sobran, se retiran y no se avisa a nadie.
+       */
+      const sigue = await this.db
+        .update(rides)
+        .set({ wave })
+        .where(and(eq(rides.id, rideId), eq(rides.status, 'NOTIFIED')))
+        .returning({ id: rides.id });
+      if (sigue.length === 0) {
+        await retirarLasNuevas();
+        this.logger.log({ rideId, wave }, 'La carrera se asignó mientras se lanzaba la oleada');
+        return;
+      }
     }
 
     await this.registrarOleada(rideId, {
@@ -312,10 +396,10 @@ export class DispatchService {
       intento,
       startedAt: new Date().toISOString(),
       expiresAt: expiresAt.toISOString(),
-      radiusKm: aTodos ? null : config.radiusKm,
+      radiusKm: masCercanos ? null : config.radiusKm,
       candidates: candidates.length,
+      ...(masCercanos ? { masCercanos: true } : {}),
       ...(wave === 1 ? {} : { arrastrados: vivas.length }),
-      ...(sinGps !== undefined ? { sinGps } : {}),
     });
 
     const zoneName = ride.zoneId ? this.zones.byId(ride.zoneId)?.name : undefined;
@@ -330,6 +414,8 @@ export class DispatchService {
       pickupText: ride.pickupText,
       pickupReference: ride.pickupReference,
       pagoElectronico: ride.pagoElectronico,
+      medioPago: ride.medioPago,
+      servicio: ride.servicio,
       passengers: ride.passengers,
       distanceKm: c.distanceKm,
       etaMinutes: c.etaMinutes,
@@ -526,7 +612,167 @@ export class DispatchService {
    * tampoco, las cierra—, pero una que la oficina dejó sin asignar, o cuyo
    * temporizador se perdió, bloqueaba al cliente indefinidamente.
    */
+  /**
+   * Cierra los turnos que se quedaron abiertos sin enviar ubicación
+   * (30/11/2026, decisión de la empresa).
+   *
+   * Un conductor que se iba a la casa sin cerrar el turno seguía «en turno»
+   * para siempre: no recibía carreras —el tope de «Ubicación vieja» lo
+   * dejaba fuera—, pero inflaba la cuenta de taxis en servicio y sus horas
+   * de turno. Ahora, al pasar ese mismo tope (20 minutos de fábrica) sin una
+   * sola ubicación, el turno se cierra solo.
+   *
+   *  - Nunca con una carrera en curso: sin señal y con pasajero no se toca.
+   *  - La pausa no lo salva: en pausa la aplicación también envía ubicación.
+   *  - El turno termina en la última ubicación que mandó, no ahora.
+   *  - Cinco minutos antes se le avisa al teléfono, una sola vez: la PWA no
+   *    envía con el celular bloqueado (iPhone), y con abrirla sigue en turno.
+   *  - La sesión no se cierra: para volver abre turno, sin PIN.
+   *
+   * La última ubicación sale de Redis y, si esa clave ya no está (reinicio
+   * de Redis), del histórico de Postgres; si nunca mandó ninguna, cuenta
+   * desde que abrió el turno.
+   */
+  async cerrarTurnosSinUbicacion(): Promise<number> {
+    const topeMin = this.zones.ajustesDespacho().posicionMaximaMin;
+    const topeMs = topeMin * 60_000;
+    // El aviso previo, cinco minutos antes; con topes muy cortos, a la mitad.
+    const avisoMs = topeMs - Math.min(5 * 60_000, topeMs / 2);
+    const ahora = Date.now();
+
+    const abiertos = await this.db
+      .select({
+        shiftId: driverShifts.id,
+        driverId: drivers.id,
+        name: drivers.name,
+        code: drivers.code,
+        plate: vehicles.plate,
+        startedAt: driverShifts.startedAt,
+        ultimaGuardada: sql<Date | string | null>`(
+          select max(${driverPositions.recordedAt}) from ${driverPositions}
+          where ${driverPositions.driverId} = ${drivers.id}
+            and ${driverPositions.recordedAt} >= ${driverShifts.startedAt}
+        )`,
+      })
+      .from(driverShifts)
+      .innerJoin(drivers, eq(drivers.id, driverShifts.driverId))
+      .innerJoin(vehicles, eq(vehicles.id, driverShifts.vehicleId))
+      .where(
+        and(
+          isNull(driverShifts.endedAt),
+          inArray(drivers.status, ['AVAILABLE', 'PAUSED']),
+          // Un turno recién abierto no puede llevar el tope sin ubicación.
+          lt(driverShifts.startedAt, new Date(ahora - avisoMs)),
+        ),
+      );
+
+    let cerrados = 0;
+    for (const turno of abiertos) {
+      try {
+        const enRedis = Number((await this.redis.hget(redisKeys.driverMeta(turno.driverId), 'at')) ?? 0);
+        const guardada = turno.ultimaGuardada ? new Date(turno.ultimaGuardada).getTime() : 0;
+        const ultima = Math.max(enRedis, guardada, turno.startedAt.getTime());
+        const sinUbicacionMs = ahora - ultima;
+        if (sinUbicacionMs < avisoMs) continue;
+
+        if (sinUbicacionMs < topeMs) {
+          // Una sola vez por cada silencio: la clave lleva la última ubicación.
+          const primera = await this.redis.set(`turno:aviso:${turno.shiftId}:${ultima}`, '1', 'EX', 3600, 'NX');
+          if (primera) {
+            const faltan = Math.max(1, Math.ceil((topeMs - sinUbicacionMs) / 60_000));
+            const aviso = {
+              titulo: 'Tu turno está por cerrarse',
+              cuerpo: `No llega tu ubicación. Abre la aplicación antes de ${faltan} min para seguir en turno.`,
+            };
+            await this.push.notifyAviso(turno.driverId, { clave: 'turno', ...aviso });
+            this.realtime.avisoAlConductor(turno.driverId, aviso);
+            /*
+             * La oficina también (30/11/2026): la alerta de conductor sin GPS
+             * existía en el panel y nadie la emitía. Así puede llamarlo antes
+             * de que se le cierre el turno, en vez de enterarse por la bitácora.
+             */
+            this.realtime.alertOffice({
+              kind: 'driver_no_gps',
+              message: `${turno.name} (${turno.code}, móvil ${turno.plate}) lleva ${Math.round(sinUbicacionMs / 60_000)} min sin enviar ubicación: se le cierra el turno en ${faltan} min si no aparece.`,
+            });
+          }
+          continue;
+        }
+
+        if (await this.fleet.tieneCarreraActiva(turno.driverId)) continue;
+
+        await this.fleet.closeShift(turno.driverId, new Date(ultima));
+        cerrados += 1;
+
+        const motivo = `Llevabas ${topeMin} minutos sin enviar ubicación. Abre turno para seguir recibiendo carreras.`;
+        // Para cuando abra la aplicación: casi nunca la tiene abierta ahora.
+        await this.fleet.anotarCierreAutomatico(turno.driverId, motivo);
+        this.realtime.turnoCerrado(turno.driverId, motivo);
+        this.realtime.alertOffice({
+          kind: 'driver_no_gps',
+          message: `Se cerró el turno de ${turno.name} (${turno.code}, móvil ${turno.plate}): ${topeMin} min sin enviar ubicación.`,
+        });
+        await this.push.notifyAviso(turno.driverId, {
+          clave: 'turno',
+          titulo: 'Tu turno se cerró',
+          cuerpo: motivo,
+        });
+        await this.audit.record({
+          actorId: undefined,
+          actorName: 'Sistema',
+          role: 'system',
+          action: `Cerró el turno del móvil ${turno.plate} por ${topeMin} minutos sin ubicación`,
+          entity: 'drivers',
+          entityId: turno.code,
+          after: { movil: turno.plate, ultimaUbicacion: new Date(ultima).toISOString(), topeMin },
+        });
+      } catch (error) {
+        this.logger.warn({ err: error, driverId: turno.driverId }, 'No se pudo cerrar un turno sin ubicación');
+      }
+    }
+    if (cerrados) this.logger.log({ cerrados, topeMin }, 'Turnos cerrados por no enviar ubicación');
+    return cerrados;
+  }
+
+  /**
+   * Carreras que se quedaron en «Pendiente» sin que saliera su primera
+   * oleada (30/11/2026): la API se reinició justo después de crearla, o
+   * Redis o la cola fallaron al lanzarla. Nadie las volvía a mirar, y como
+   * «Pendiente» cuenta como carrera activa, el cliente tampoco podía pedir
+   * otro taxi. Se lanzan de nuevo.
+   */
+  /** La firma del acuse de una oferta, para quien la recupera sin socket ni aviso. */
+  firmaAcuse(offerId: string): string {
+    return this.push.firmaAcuse(offerId);
+  }
+
+  async rescatarPendientesSinOleada(): Promise<number> {
+    const limite = new Date(Date.now() - 2 * 60_000);
+    const quietas = await this.db
+      .select({ id: rides.id })
+      .from(rides)
+      .where(and(eq(rides.status, 'PENDING'), lt(rides.updatedAt, limite)))
+      .limit(50);
+    let lanzadas = 0;
+    for (const { id } of quietas) {
+      try {
+        await this.startWave(id, 1);
+        lanzadas += 1;
+      } catch (error) {
+        this.logger.warn({ err: error, rideId: id }, 'No se pudo lanzar una carrera pendiente');
+      }
+    }
+    if (lanzadas) this.logger.warn({ lanzadas }, 'Carreras pendientes sin oleada: se lanzaron');
+    return lanzadas;
+  }
+
   async expireStaleUnassigned(): Promise<number> {
+    await this.rescatarNotificadasColgadas().catch((error: unknown) =>
+      this.logger.warn({ err: error }, 'Falló el rescate de carreras notificadas'),
+    );
+    await this.rescatarPendientesSinOleada().catch((error: unknown) =>
+      this.logger.warn({ err: error }, 'Falló el rescate de carreras pendientes'),
+    );
     // Nunca antes de que le toque al relanzamiento automático, aunque la
     // configuración ponga una espera más larga que la caducidad.
     const segundos = Math.max(
@@ -610,21 +856,105 @@ export class DispatchService {
     await this.escalate(rideId, wave);
   }
 
+  /**
+   * Pasa de la oleada `wave` a la siguiente, o la da por agotada. Una sola
+   * vez por oleada e intento (25/11/2026): al vencer la oleada y con el
+   * último rechazo a la vez, las dos llamadas escalaban. La segunda chocaba
+   * con el índice único de ofertas o con INVALID_TRANSITION, y ese error le
+   * llegaba al conductor que acababa de rechazar.
+   *
+   * Son dos piezas:
+   *  - un cerrojo en Redis mientras dura el paso, para que dos llamadas no
+   *    corran a la vez. Se suelta siempre al terminar y caduca solo en 30 s:
+   *    si la API muere a mitad, el reintento del temporizador (BullMQ) o el
+   *    barrido de cada minuto encuentran el camino libre. Con una reserva
+   *    larga, ese reintento se la encontraba tomada y la carrera se quedaba
+   *    «Notificada» para siempre;
+   *  - con el cerrojo ya tomado, se vuelve a mirar la carrera: si la oleada
+   *    ya avanzó o la carrera dejó de buscar conductor, quien llega tarde no
+   *    hace nada.
+   */
   private async escalate(rideId: string, wave: Oleada): Promise<void> {
+    const clave = redisKeys.escalada(rideId);
+    const gano = await this.redis.set(clave, '1', 'EX', 30, 'NX');
+    if (gano !== 'OK') {
+      this.logger.debug({ rideId, wave }, 'Otra llamada está escalando esta carrera');
+      return;
+    }
+    try {
+      const ride = await this.ridesService.byId(rideId);
+      if (ride.status !== 'NOTIFIED' || ride.wave !== wave) {
+        this.logger.debug(
+          { rideId, wave, status: ride.status, actual: ride.wave },
+          'La oleada ya quedó atrás: no se escala',
+        );
+        return;
+      }
+      await this.escalarReservado(rideId, wave);
+    } finally {
+      await this.redis.del(clave).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Red de seguridad (25/11/2026): una carrera «Notificada» sin ninguna
+   * oferta viva y quieta hace rato perdió su temporizador (reinicio de la
+   * API, cola caída, un fallo a mitad de una oleada). Se escala desde donde
+   * quedó. Nadie más la miraba: `expireStaleUnassigned` solo ve las «Sin
+   * asignar».
+   */
+  async rescatarNotificadasColgadas(): Promise<number> {
+    const limite = new Date(Date.now() - 3 * 60_000);
+    const colgadas = await this.db.execute<{ id: string; wave: number | null }>(sql`
+      select r.id, r.wave
+        from rides r
+       where r.status = 'NOTIFIED'
+         and r.updated_at < ${limite}
+         and not exists (
+           select 1 from ride_offers o
+            where o.ride_id = r.id
+              and o.response = 'pending'
+              and o.revoked_at is null
+              and o.expires_at > now()
+         )
+       limit 50
+    `);
+    let rescatadas = 0;
+    for (const { id, wave } of colgadas.rows) {
+      try {
+        await this.escalate(id, (wave ?? 1) as Oleada);
+        rescatadas += 1;
+      } catch (error) {
+        this.logger.warn({ err: error, rideId: id }, 'No se pudo rescatar una carrera notificada sin ofertas');
+      }
+    }
+    if (rescatadas) this.logger.warn({ rescatadas }, 'Carreras notificadas sin ofertas vivas: se escalaron');
+    return rescatadas;
+  }
+
+  private async escalarReservado(rideId: string, wave: Oleada): Promise<void> {
     if (wave < 3) {
       await this.startWave(rideId, (wave + 1) as 2 | 3);
       return;
     }
 
     /*
-     * Tras la tercera, la ronda final a todos los conductores disponibles,
-     * sin mirar distancia, con los de las tres oleadas todavía dentro. La
-     * empresa la quiere siempre (3/11/2026); `OLEADA_FINAL_A_TODOS=false`
-     * la apaga.
+     * Los más cercanos que haya (26/11/2026). Si en las tres rondas de este
+     * intento no hubo a quién avisar —no hay ningún taxi dentro del tope—,
+     * el más cercano disponible sigue siendo el más cercano aunque esté a
+     * 6 km: es el caso de una vereda. Si sí hubo a quién avisar y nadie
+     * aceptó, no se abre: la carrera se relanza cerca.
      */
-    if (wave === 3 && this.env.OLEADA_FINAL_A_TODOS) {
-      await this.startWave(rideId, OLEADA_A_TODOS);
-      return;
+    if (wave === 3 && this.zones.ajustesDespacho().lejanos.candidatos > 0) {
+      const actual = await this.ridesService.byId(rideId);
+      const [avisados] = await this.db
+        .select({ n: sql<number>`count(*)::int` })
+        .from(rideOffers)
+        .where(and(eq(rideOffers.rideId, rideId), eq(rideOffers.intento, actual.intentoDespacho)));
+      if ((avisados?.n ?? 0) === 0) {
+        await this.startWave(rideId, OLEADA_A_TODOS);
+        return;
+      }
     }
 
     // Agotadas las oleadas: estado Sin asignar, evento y alerta sonora en el
@@ -674,11 +1004,14 @@ export class DispatchService {
      * para no buscar el problema donde no está.
      */
     const electronico = ride.pagoElectronico;
-    const conQuien = electronico ? 'conductores con pago electrónico' : 'conductores';
+    // «Nequi · Lleva mascota»: lo que la carrera exige y achica la lista.
+    // En mitad de la frase, «pago electrónico» va en minúscula; «Nequi» no.
+    const exige = resumenDeExigencias(ride).replace(/^Pago electrónico/, 'pago electrónico');
+    const conQuien = exige ? `conductores con ${exige}` : 'conductores';
     const motivo = nadieLaVio
       ? `Ninguna oleada encontró ${conQuien}`
-      : electronico
-        ? 'Nadie con pago electrónico aceptó la carrera'
+      : exige
+        ? `Nadie con ${exige} aceptó la carrera`
         : 'Nadie aceptó la carrera';
 
     /*
@@ -712,7 +1045,13 @@ export class DispatchService {
           ? {
               event: {
                 type: 'ride.no_driver' as const,
-                payload: { pagoElectronico: electronico, relanzamiento: true, intento: ride.intentoDespacho },
+                payload: {
+                  pagoElectronico: electronico,
+                  medioPago: ride.medioPago,
+                  servicio: ride.servicio,
+                  relanzamiento: true,
+                  intento: ride.intentoDespacho,
+                },
               },
             }
           : {}),
@@ -780,14 +1119,40 @@ export class DispatchService {
     at?: { lat: number; lng: number },
   ) {
     const antes = await this.ridesService.byId(rideId);
+
+    /*
+     * La sanción (27/11/2026) se DECIDE antes de soltar la carrera —la nota
+     * del historial la menciona— pero se APLICA después: si soltarla falla
+     * (la oficina la reasignó o la canceló en ese instante, o es un segundo
+     * toque), el conductor no puede quedar suspendido por una carrera que no
+     * llegó a soltar. Y se aplica antes de `releaseDriver`, que mira si quedó
+     * suspendido para cerrarle el turno en vez de dejarlo disponible.
+     */
+    const [previas] = await this.db
+      .select({ n: sql<number>`count(*)::int` })
+      .from(rideDriverCancellations)
+      .where(
+        and(
+          eq(rideDriverCancellations.driverId, conductor.id),
+          inArray(rideDriverCancellations.motivo, ['falla_mecanica', 'accidente', 'emergencia']),
+          sql`${rideDriverCancellations.createdAt} >= date_trunc('day', now() at time zone 'America/Bogota') at time zone 'America/Bogota'`,
+        ),
+      );
+    const sancion = sancionPorCancelar(motivo.clave, previas?.n ?? 0);
+    let suspendidoHasta: Date | null = null;
+
     await this.ridesService.transition(rideId, 'NOTIFIED', SYSTEM, {
-      note: `${conductor.name} (${conductor.code}) canceló por fuerza mayor: ${motivo.texto}. Se busca otro taxi.`,
+      note: `${conductor.name} (${conductor.code}) canceló: ${motivo.texto}. Se busca otro taxi.${
+        sancion ? ` Quedó suspendido ${sancion.minutos} minutos.` : ''
+      }`,
       at,
       patch: { driverId: null, vehicleId: null, assignedAt: null, arrivedAt: null },
       event: {
         type: 'ride.no_driver',
         payload: {
           pagoElectronico: antes.pagoElectronico,
+          medioPago: antes.medioPago,
+          servicio: antes.servicio,
           conductorCancelo: true,
           motivo: motivo.clave,
           // En qué iba: si ya estaba en el punto, el cliente lo estaba viendo.
@@ -805,17 +1170,45 @@ export class DispatchService {
       lat: at?.lat ?? null,
       lng: at?.lng ?? null,
     });
+    if (sancion) {
+      suspendidoHasta = await this.fleet.sancionar(
+        conductor.id,
+        sancion.minutos,
+        `Automática: ${sancion.razon} (${antes.code}: ${motivo.texto}).`,
+      );
+      await this.audit.record({
+        actorId: undefined,
+        actorName: 'Sistema',
+        role: 'system',
+        action: `Suspendió un conductor por ${sancion.minutos} minutos por cancelar una carrera`,
+        entity: 'drivers',
+        entityId: conductor.code,
+        after: { hasta: suspendidoHasta.toISOString(), carrera: antes.code, motivo: motivo.clave, razon: sancion.razon },
+      });
+    }
     await this.releaseDriver(conductor.id);
+    if (sancion && suspendidoHasta) {
+      this.realtime.turnoCerrado(
+        conductor.id,
+        `Quedó suspendido ${sancion.minutos} minutos por cancelar una carrera que ya había aceptado. Puede volver a las ${horaLocal(suspendidoHasta)}.`,
+      );
+    }
 
     this.realtime.alertOffice({
       kind: 'driver_cancelled',
       rideId,
       code: antes.code,
-      message: `${conductor.name} (${conductor.code}) canceló ${antes.code}: ${motivo.texto}. Se está buscando otro taxi solo.`,
+      message: `${conductor.name} (${conductor.code}) canceló ${antes.code}: ${motivo.texto}. Se está buscando otro taxi solo.${
+        sancion ? ` Quedó suspendido ${sancion.minutos} minutos: ${sancion.razon}.` : ''
+      }`,
     });
 
     await this.startWave(rideId, 1);
-    return this.ridesService.byId(rideId);
+    return {
+      ...(await this.ridesService.byId(rideId)),
+      // Para que la aplicación del conductor se lo diga en el acto.
+      sancion: sancion && suspendidoHasta ? { minutos: sancion.minutos, hasta: suspendidoHasta.toISOString(), razon: sancion.razon } : null,
+    };
   }
 
   /* ---------------------------------------------------------- aceptación */
@@ -832,200 +1225,22 @@ export class DispatchService {
     const eventIds: string[] = [];
     const revokedDrivers: string[] = [];
 
-    await this.db
-      .transaction(async (tx) => {
-        const result = await tx.execute<{ id: string; code: string; version: number; pago_electronico: boolean }>(sql`
-          update rides
-             set status = 'ASSIGNED',
-                 driver_id = ${driverId},
-                 -- El taxi con el que va: el del turno abierto. Sin esto la
-                 -- carrera no sabía qué placa la llevó.
-                 vehicle_id = (
-                   select s.vehicle_id from driver_shifts s
-                    where s.driver_id = ${driverId} and s.ended_at is null
-                    limit 1
-                 ),
-                 assigned_at = now(),
-                 version = version + 1,
-                 updated_at = now()
-           where id = ${rideId}
-             and status = 'NOTIFIED'
-             and exists (
-               select 1 from ride_offers o
-                where o.ride_id = ${rideId}
-                  and o.driver_id = ${driverId}
-                  and o.expires_at > now()
-                  and o.revoked_at is null
-                  and o.response = 'pending'
-             )
-             -- Sin turno abierto no se toma carrera (17/11/2026): antes un
-             -- conductor que había cerrado turno aceptaba igual una oferta
-             -- que le quedó en pantalla, y la carrera salía sin taxi.
-             and exists (
-               select 1 from driver_shifts s
-                where s.driver_id = ${driverId} and s.ended_at is null
-             )
-          returning id, code, version, pago_electronico
-        `);
+    const resultado = await this.db
+      .transaction((tx) => this.aceptarEnTx(tx, rideId, driverId, actor, eventIds, revokedDrivers))
+      .catch(traducirConductorOcupado);
 
-        const row = result.rows[0];
-        if (!row) {
-          // Sin fila de vuelta hay dos causas posibles, y al conductor le
-          // importa la diferencia: o alguien se adelantó, o su oferta venció.
-          const [ride] = await tx
-            .select({ status: rides.status })
-            .from(rides)
-            .where(eq(rides.id, rideId))
-            .limit(1);
+    if (resultado === 'ya_era_suya') return this.ridesService.byId(rideId);
+    return this.trasAceptar(rideId, driverId, actor, eventIds, revokedDrivers);
+  }
 
-          if (!ride) throw new AppError('NOT_FOUND', `No existe la carrera ${rideId}`);
-          if (ride.status !== 'NOTIFIED') {
-            throw new AppError('RIDE_ALREADY_TAKEN', 'Otro conductor aceptó la carrera primero');
-          }
-          const [turno] = await tx
-            .select({ id: driverShifts.id })
-            .from(driverShifts)
-            .where(and(eq(driverShifts.driverId, driverId), isNull(driverShifts.endedAt)))
-            .limit(1);
-          if (!turno) {
-            throw new AppError('DRIVER_BUSY', 'No tienes turno abierto: abre el turno para tomar carreras.');
-          }
-          throw new AppError('OFFER_NOT_VALID', 'La oferta venció o fue revocada');
-        }
-
-        // En la misma transacción: el conductor pasa a En carrera, las demás
-        // ofertas se revocan y el evento entra al outbox (§5.1).
-        await tx.update(drivers).set({ status: 'ON_RIDE' }).where(eq(drivers.id, driverId));
-
-        /*
-         * El historial también va aquí dentro.
-         *
-         * La aceptación no pasa por `RidesService.transition` —necesita la
-         * sentencia atómica—, así que si no se escribe a mano, la bitácora
-         * salta de «Notificada» a «Conductor en el sitio» y el momento de la
-         * asignación desaparece. Es la fila que sostiene RF-44 (tiempo hasta
-         * la asignación) y la que explica quién tomó la carrera.
-         */
-        const driver = await tx
-          .select({
-            name: drivers.name,
-            code: drivers.code,
-            plate: vehicles.plate,
-            vehicleType: vehicles.type,
-            movil: vehicles.internalNumber,
-          })
-          .from(drivers)
-          .leftJoin(rides, eq(rides.id, rideId))
-          .leftJoin(vehicles, eq(vehicles.id, rides.vehicleId))
-          .where(eq(drivers.id, driverId))
-          .limit(1);
-
-        await tx.insert(rideStatusHistory).values({
-          id: uuidv7(),
-          rideId,
-          fromStatus: 'NOTIFIED',
-          toStatus: 'ASSIGNED',
-          actor: actor.kind,
-          actorName: driver[0]?.name ?? actor.name,
-          actorId: driverId,
-          note: actor.kind === 'operator' ? 'Asignación manual' : undefined,
-        });
-
-        await this.audit.record(
-          {
-            actorId: actor.id,
-            actorName: actor.name,
-            role: actor.role ?? actor.kind,
-            action: 'Aceptó la carrera',
-            entity: 'rides',
-            entityId: row.code,
-            before: { status: 'NOTIFIED' },
-            after: { status: 'ASSIGNED', driverId, version: row.version },
-            ip: actor.ip,
-          },
-          tx as unknown as Database,
-        );
-
-        await tx
-          .update(rideOffers)
-          .set({ response: 'accepted', respondedAt: new Date() })
-          .where(and(eq(rideOffers.rideId, rideId), eq(rideOffers.driverId, driverId)));
-
-        // Se anota a quién se le retira para poder quitarle también el aviso
-        // del teléfono: si no, le quedaría en pantalla una carrera que ya no
-        // puede tomar.
-        const revoked = await tx
-          .update(rideOffers)
-          .set({ response: 'revoked', revokedAt: new Date() })
-          .where(
-            and(
-              eq(rideOffers.rideId, rideId),
-              eq(rideOffers.response, 'pending'),
-              isNull(rideOffers.revokedAt),
-            ),
-          )
-          .returning({ driverId: rideOffers.driverId });
-
-        revokedDrivers.push(...revoked.map((row) => row.driverId));
-
-        /*
-         * Si otro conductor la había soltado por fuerza mayor, para el cliente
-         * es un taxi nuevo: «Le asignamos otro taxi» (21/11/2026).
-         */
-        const [soltada] = await tx
-          .select({ n: sql<number>`count(*)::int` })
-          .from(rideDriverCancellations)
-          .where(eq(rideDriverCancellations.rideId, rideId));
-        eventIds.push(
-          await this.outbox.enqueue(tx, {
-            type: (soltada?.n ?? 0) > 0 ? 'ride.reassigned' : 'ride.assigned',
-            rideId,
-            rideCode: row.code,
-            rideVersion: row.version,
-            /*
-             * Lo que el cliente necesita para reconocer el taxi: quién va, su
-             * código interno y la placa. n8n lo usa para el aviso de
-             * «ya va en camino» sin tener que pedir el detalle de la carrera.
-             */
-            payload: {
-              code: row.code,
-              driverId,
-              pagoElectronico: row.pago_electronico,
-              driver: {
-                id: driverId,
-                code: driver[0]?.code ?? null,
-                name: driver[0]?.name ?? null,
-                plate: driver[0]?.plate ?? null,
-                vehicleType: driver[0]?.vehicleType ?? null,
-                // El número del móvil en la empresa («002»), si el taxi lo tiene.
-                movil: driver[0]?.movil ?? null,
-              },
-            },
-          }),
-        );
-
-        return row;
-      })
-      .catch((error: unknown) => {
-        /*
-         * El índice parcial `one_active_ride_per_driver` es el respaldo
-         * estructural de §5.1: si el conductor ya tiene una carrera activa
-         * —una que se quedó colgada tras una caída, por ejemplo—, la base
-         * rechaza la asignación aunque la sentencia condicional sí hubiera
-         * encontrado esta carrera en Notificada.
-         *
-         * Sin esta traducción, el conductor recibe un 500 opaco en mitad de
-         * la calle en vez de saber que debe cerrar la carrera anterior.
-         */
-        if (isUniqueViolation(error, 'one_active_ride_per_driver')) {
-          throw new AppError(
-            'DRIVER_BUSY',
-            'Ya tienes una carrera activa. Termínala o llama a la oficina.',
-          );
-        }
-        throw error;
-      });
-
+  /** Lo que se hace al confirmar la asignación: avisos y pantallas. */
+  private async trasAceptar(
+    rideId: string,
+    driverId: string,
+    actor: Actor,
+    eventIds: string[],
+    revokedDrivers: string[],
+  ) {
     await this.outbox.notify(eventIds);
 
     // Tras el commit, el socket retira la oferta de las otras pantallas en
@@ -1040,6 +1255,215 @@ export class DispatchService {
 
     this.logger.log({ rideId, driverId, actor: actor.name }, 'Carrera asignada');
     return ride;
+  }
+
+  /**
+   * La aceptación atómica, dentro de la transacción de quien llama: la de
+   * `accept` o la de `assignManually`, que así crea la oferta y la acepta en
+   * un solo commit.
+   *
+   * Devuelve `ya_era_suya` si la carrera ya está asignada a este mismo
+   * conductor: un reintento tras una caída de red no es «otro aceptó».
+   */
+  private async aceptarEnTx(
+    tx: Tx,
+    rideId: string,
+    driverId: string,
+    actor: Actor,
+    eventIds: string[],
+    revokedDrivers: string[],
+  ): Promise<'aceptada' | 'ya_era_suya'> {
+    const result = await tx.execute<{ id: string; code: string; version: number; pago_electronico: boolean; medio_pago: string; servicio: string | null }>(sql`
+      update rides
+         set status = 'ASSIGNED',
+             driver_id = ${driverId},
+             -- El taxi con el que va: el del turno abierto. Sin esto la
+             -- carrera no sabía qué placa la llevó.
+             vehicle_id = (
+               select s.vehicle_id from driver_shifts s
+                where s.driver_id = ${driverId} and s.ended_at is null
+                limit 1
+             ),
+             assigned_at = now(),
+             version = version + 1,
+             updated_at = now()
+       where id = ${rideId}
+         and status = 'NOTIFIED'
+         and exists (
+           select 1 from ride_offers o
+            where o.ride_id = ${rideId}
+              and o.driver_id = ${driverId}
+              and o.expires_at > now()
+              and o.revoked_at is null
+              and o.response = 'pending'
+         )
+         -- Sin turno abierto no se toma carrera (17/11/2026): antes un
+         -- conductor que había cerrado turno aceptaba igual una oferta
+         -- que le quedó en pantalla, y la carrera salía sin taxi.
+         and exists (
+           select 1 from driver_shifts s
+            where s.driver_id = ${driverId} and s.ended_at is null
+         )
+         -- En pausa no se toma carrera (25/11/2026), aunque le quedara una
+         -- oferta en pantalla.
+         and not exists (
+           select 1 from drivers d where d.id = ${driverId} and d.status = 'PAUSED'
+         )
+      returning id, code, version, pago_electronico, medio_pago, servicio
+    `);
+
+    const row = result.rows[0];
+    if (!row) {
+      // Sin fila de vuelta hay dos causas posibles, y al conductor le
+      // importa la diferencia: o alguien se adelantó, o su oferta venció.
+      const [ride] = await tx
+        .select({ status: rides.status, driverId: rides.driverId })
+        .from(rides)
+        .where(eq(rides.id, rideId))
+        .limit(1);
+
+      if (!ride) throw new AppError('NOT_FOUND', `No existe la carrera ${rideId}`);
+      // El mismo conductor repitió «Aceptar» porque no le llegó la respuesta
+      // (señal mala): ya es suya, no «otro aceptó primero».
+      if (ride.driverId === driverId && ['ASSIGNED', 'DRIVER_ARRIVED', 'IN_PROGRESS'].includes(ride.status)) {
+        return 'ya_era_suya';
+      }
+      if (ride.status !== 'NOTIFIED') {
+        throw new AppError('RIDE_ALREADY_TAKEN', 'Otro conductor aceptó la carrera primero');
+      }
+      const [turno] = await tx
+        .select({ id: driverShifts.id })
+        .from(driverShifts)
+        .where(and(eq(driverShifts.driverId, driverId), isNull(driverShifts.endedAt)))
+        .limit(1);
+      if (!turno) {
+        throw new AppError('DRIVER_BUSY', 'No tienes turno abierto: abre el turno para tomar carreras.');
+      }
+      const [yo] = await tx
+        .select({ status: drivers.status })
+        .from(drivers)
+        .where(eq(drivers.id, driverId))
+        .limit(1);
+      if (yo?.status === 'PAUSED') {
+        throw new AppError('DRIVER_BUSY', 'Estás en pausa: vuelve a estar disponible para tomar carreras.');
+      }
+      throw new AppError('OFFER_NOT_VALID', 'La oferta venció o fue revocada');
+    }
+
+    // En la misma transacción: el conductor pasa a En carrera, las demás
+    // ofertas se revocan y el evento entra al outbox (§5.1).
+    await tx.update(drivers).set({ status: 'ON_RIDE' }).where(eq(drivers.id, driverId));
+
+    /*
+     * El historial también va aquí dentro.
+     *
+     * La aceptación no pasa por `RidesService.transition` —necesita la
+     * sentencia atómica—, así que si no se escribe a mano, la bitácora
+     * salta de «Notificada» a «Conductor en el sitio» y el momento de la
+     * asignación desaparece. Es la fila que sostiene RF-44 (tiempo hasta
+     * la asignación) y la que explica quién tomó la carrera.
+     */
+    const driver = await tx
+      .select({
+        name: drivers.name,
+        code: drivers.code,
+        plate: vehicles.plate,
+        vehicleType: vehicles.type,
+        movil: vehicles.internalNumber,
+      })
+      .from(drivers)
+      .leftJoin(rides, eq(rides.id, rideId))
+      .leftJoin(vehicles, eq(vehicles.id, rides.vehicleId))
+      .where(eq(drivers.id, driverId))
+      .limit(1);
+
+    await tx.insert(rideStatusHistory).values({
+      id: uuidv7(),
+      rideId,
+      fromStatus: 'NOTIFIED',
+      toStatus: 'ASSIGNED',
+      actor: actor.kind,
+      actorName: driver[0]?.name ?? actor.name,
+      actorId: driverId,
+      note: actor.kind === 'operator' ? 'Asignación manual' : undefined,
+    });
+
+    await this.audit.record(
+      {
+        actorId: actor.id,
+        actorName: actor.name,
+        role: actor.role ?? actor.kind,
+        action: 'Aceptó la carrera',
+        entity: 'rides',
+        entityId: row.code,
+        before: { status: 'NOTIFIED' },
+        after: { status: 'ASSIGNED', driverId, version: row.version },
+        ip: actor.ip,
+      },
+      tx as unknown as Database,
+    );
+
+    await tx
+      .update(rideOffers)
+      .set({ response: 'accepted', respondedAt: new Date() })
+      .where(and(eq(rideOffers.rideId, rideId), eq(rideOffers.driverId, driverId)));
+
+    // Se anota a quién se le retira para poder quitarle también el aviso
+    // del teléfono: si no, le quedaría en pantalla una carrera que ya no
+    // puede tomar.
+    const revoked = await tx
+      .update(rideOffers)
+      .set({ response: 'revoked', revokedAt: new Date() })
+      .where(
+        and(
+          eq(rideOffers.rideId, rideId),
+          eq(rideOffers.response, 'pending'),
+          isNull(rideOffers.revokedAt),
+        ),
+      )
+      .returning({ driverId: rideOffers.driverId });
+
+    revokedDrivers.push(...revoked.map((row) => row.driverId));
+
+    /*
+     * Si otro conductor la había soltado por fuerza mayor, para el cliente
+     * es un taxi nuevo: «Le asignamos otro taxi» (21/11/2026).
+     */
+    const [soltada] = await tx
+      .select({ n: sql<number>`count(*)::int` })
+      .from(rideDriverCancellations)
+      .where(eq(rideDriverCancellations.rideId, rideId));
+    eventIds.push(
+      await this.outbox.enqueue(tx, {
+        type: (soltada?.n ?? 0) > 0 ? 'ride.reassigned' : 'ride.assigned',
+        rideId,
+        rideCode: row.code,
+        rideVersion: row.version,
+        /*
+         * Lo que el cliente necesita para reconocer el taxi: quién va, su
+         * código interno y la placa. n8n lo usa para el aviso de
+         * «ya va en camino» sin tener que pedir el detalle de la carrera.
+         */
+        payload: {
+          code: row.code,
+          driverId,
+          pagoElectronico: row.pago_electronico,
+          medioPago: row.medio_pago,
+          servicio: row.servicio,
+          driver: {
+            id: driverId,
+            code: driver[0]?.code ?? null,
+            name: driver[0]?.name ?? null,
+            plate: driver[0]?.plate ?? null,
+            vehicleType: driver[0]?.vehicleType ?? null,
+            // El número del móvil en la empresa («002»), si el taxi lo tiene.
+            movil: driver[0]?.movil ?? null,
+          },
+        },
+      }),
+    );
+
+    return 'aceptada';
   }
 
   /** Rechazo explícito: no espera al vencimiento para seguir buscando. */
@@ -1070,7 +1494,12 @@ export class DispatchService {
     // Si era el último que la tenía —de esta oleada o de las anteriores, que
     // siguen dentro—, se pasa a la siguiente ya.
     if ((pending?.count ?? 0) === 0 && ride.status === 'NOTIFIED') {
-      await this.escalate(rideId, (ride.wave ?? 1) as Oleada);
+      // El rechazo ya quedó guardado: si escalar falla, es problema del
+      // despacho (el temporizador de la oleada lo reintenta), no del
+      // conductor, que no tiene que ver un error por haber dicho que no.
+      await this.escalate(rideId, (ride.wave ?? 1) as Oleada).catch((error: unknown) =>
+        this.logger.error({ err: error, rideId }, 'No se pudo escalar tras el rechazo'),
+      );
     }
   }
 
@@ -1085,7 +1514,12 @@ export class DispatchService {
      * cambia primero la carrera y después se asigna.
      */
     const [conductor] = await this.db
-      .select({ name: drivers.name, acepta: drivers.aceptaPagoElectronico, suspendidoHasta: drivers.suspendidoHasta })
+      .select({
+        name: drivers.name,
+        aceptaPagoElectronico: drivers.aceptaPagoElectronico,
+        capacidades: drivers.capacidades,
+        suspendidoHasta: drivers.suspendidoHasta,
+      })
       .from(drivers)
       .where(eq(drivers.id, driverId))
       .limit(1);
@@ -1097,10 +1531,17 @@ export class DispatchService {
       );
     }
     const ride = await this.ridesService.byId(rideId);
-    if (ride.pagoElectronico && !conductor.acepta) {
+    const sinPapeles = await this.fleet.impedimentoPorDocumentos(driverId);
+    if (sinPapeles) {
+      throw new AppError('DOCUMENTS_EXPIRED', `${conductor.name} no puede recibir carreras: ${sinPapeles}`);
+    }
+    const impedimento = porQueNoPuede(conductor, ride);
+    if (impedimento) {
       throw new AppError(
         'DRIVER_NO_ELECTRONIC_PAYMENT',
-        `${conductor.name} no recibe pagos electrónicos. Elige a otro, o cambia la carrera a efectivo si el cliente puede.`,
+        ride.servicio && conductorPuede(conductor, { medioPago: ride.medioPago })
+          ? `${conductor.name} ${impedimento}. Elige a otro conductor.`
+          : `${conductor.name} ${impedimento}. Elige a otro, o cambia el medio de pago si el cliente puede.`,
       );
     }
 
@@ -1118,7 +1559,16 @@ export class DispatchService {
      *    un conductor que ya había tenido esa oferta vencida chocaba con el
      *    índice único, la aceptación fallaba y la carrera quedaba «Notificada»
      *    sin temporizador, colgada para siempre.
+     *
+     * Y la aceptación va en la MISMA transacción (25/11/2026). Antes la
+     * carrera se pasaba a «Notificada» en un commit y se aceptaba en otro: si
+     * el conductor tomaba otra oferta en medio, la aceptación fallaba y una
+     * carrera que venía de «Sin asignar» quedaba «Notificada» sin
+     * temporizador, y `expireStaleUnassigned` no la veía. Ahora, si falla, no
+     * cambia nada.
      */
+    const eventIds: string[] = [];
+    const revokedDrivers: string[] = [];
     await this.db.transaction(async (tx) => {
       const [actual] = await tx
         .select({ status: rides.status, intento: rides.intentoDespacho, code: rides.code })
@@ -1187,9 +1637,11 @@ export class DispatchService {
           target: [rideOffers.rideId, rideOffers.driverId, rideOffers.wave, rideOffers.intento],
           set: { response: 'pending', revokedAt: null, respondedAt: null, expiresAt },
         });
-    });
 
-    return this.accept(rideId, driverId, actor);
+      await this.aceptarEnTx(tx, rideId, driverId, actor, eventIds, revokedDrivers);
+    }).catch(traducirConductorOcupado);
+
+    return this.trasAceptar(rideId, driverId, actor, eventIds, revokedDrivers);
   }
 
   async revokeOffers(rideId: string): Promise<void> {

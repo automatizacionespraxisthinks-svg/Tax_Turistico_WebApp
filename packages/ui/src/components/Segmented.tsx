@@ -27,7 +27,7 @@ export function Segmented<T extends string>({
   value: T;
   onChange: (next: T) => void;
   size?: 'sm' | 'md';
-  /** Contenedor de tinta con la opción activa en azul: el selector de periodo. */
+  /** Contenedor de tinta con la opción activa en amarillo: el selector de periodo. */
   ink?: boolean;
   className?: string;
 }) {
@@ -56,7 +56,7 @@ export function Segmented<T extends string>({
               size === 'sm' ? 'h-6 px-2 text-caption' : 'h-7.5 px-3 text-base',
               ink
                 ? active
-                  ? 'text-on-accent'
+                  ? 'text-on-brand'
                   : 'text-on-ink hover:text-on-accent'
                 : active
                   ? 'text-ink'

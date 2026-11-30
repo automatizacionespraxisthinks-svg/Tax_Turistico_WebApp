@@ -1,3 +1,4 @@
+import type { MedioDePago, Servicio } from '@tax/shared';
 import type { WaveLogEntry } from '@tax/shared';
 import { Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
 import {
@@ -21,6 +22,9 @@ export interface OfferPush {
    * dirección de recogida.
    */
   pagoElectronico: boolean;
+  /** El medio exacto y el servicio (27/11/2026); una app vieja los ignora. */
+  medioPago?: MedioDePago;
+  servicio?: Servicio | null;
   passengers: number;
   distanceKm: number;
   etaMinutes: number;
@@ -148,6 +152,27 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     this.logger.debug({ id: client.id }, 'Socket desconectado');
   }
 
+  /**
+   * Quién de la oficina tiene el panel abierto en este momento (29/11/2026).
+   *
+   * Sale de los sockets vivos, no de la base: una sesión dura doce horas y
+   * no dice si la persona sigue ahí. Con el panel cerrado, o sin red, el
+   * socket se cae en menos de un minuto y deja de contar.
+   */
+  async oficinaEnLinea(): Promise<Set<string>> {
+    const enLinea = new Set<string>();
+    if (!this.server) return enLinea;
+    try {
+      for (const socket of await this.server.in('office').fetchSockets()) {
+        const id = (socket.data.principal as { id?: string } | undefined)?.id;
+        if (id) enLinea.add(id);
+      }
+    } catch (error) {
+      this.logger.warn({ err: error }, 'No se pudo saber quién está en línea');
+    }
+    return enLinea;
+  }
+
   /* --------------------------------------------------------------- envíos */
 
   /** Oferta de carrera a un conductor concreto. */
@@ -220,6 +245,15 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       socket.emit('session:closed', { motivo });
       socket.disconnect(true);
     }
+  }
+
+  /**
+   * Un aviso para el conductor por el socket (30/11/2026), además del aviso
+   * web. La app nativa no tiene suscripción a avisos web: sin esto no se
+   * enteraba de «tu turno está por cerrarse» hasta que ya se había cerrado.
+   */
+  avisoAlConductor(driverId: string, aviso: { titulo: string; cuerpo: string }): void {
+    this.server?.to(`driver:${driverId}`).emit('driver:aviso', aviso);
   }
 
   turnoCerrado(driverId: string, motivo: string): void {

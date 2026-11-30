@@ -71,14 +71,61 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
   if (response.status === 204) return undefined as T;
 
-  const text = await response.text();
-  const payload: unknown = text ? JSON.parse(text) : null;
+  /*
+   * Durante un despliegue el proxy contesta con HTML (502). Antes eso rompía
+   * `JSON.parse` con un SyntaxError que no era `ApiError`, y el panel no
+   * podía decir «el servidor no responde». Igual que en la PWA.
+   */
+  let text = '';
+  try {
+    text = await response.text();
+  } catch (cause) {
+    // La conexión se cortó a mitad del cuerpo. En un error no importa (se
+    // informa con el código HTTP); en una respuesta buena no se puede dar
+    // por recibida, o la pantalla recibiría `null` donde espera datos.
+    if (response.ok) {
+      throw new ApiError({
+        type: 'about:blank',
+        title: 'Sin conexión con el servidor',
+        status: 0,
+        code: 'NETWORK',
+        detail: cause instanceof Error ? cause.message : undefined,
+      });
+    }
+  }
+  let payload: unknown = null;
+  let jsonInvalido = false;
+  try {
+    payload = text ? JSON.parse(text) : null;
+  } catch {
+    jsonInvalido = true;
+  }
+
+  if (response.ok && jsonInvalido) {
+    throw new ApiError({
+      type: 'about:blank',
+      title: 'El servidor respondió algo que el panel no entiende',
+      status: response.status,
+      code: 'INTERNAL',
+    });
+  }
 
   if (!response.ok) {
+    /*
+     * La sesión ya no vale (30/11/2026): la cerró el servidor —por ejemplo,
+     * tras cinco códigos del segundo factor equivocados— o venció. Antes el
+     * panel se quedaba en una pantalla donde todo fallaba; ahora vuelve al
+     * acceso. Las rutas de /v1/auth no: allí un 401 es «contraseña o código
+     * incorrecto» y lo maneja la propia pantalla de acceso.
+     */
+    if (response.status === 401 && !path.startsWith('/v1/auth/') && typeof window !== 'undefined') {
+      window.location.reload();
+    }
     const problem = payload as Partial<ProblemDocument> | null;
     throw new ApiError({
       type: problem?.type ?? 'about:blank',
-      title: problem?.title ?? response.statusText,
+      // En HTTP/2 `statusText` viene vacío: sin esto el aviso salía sin texto.
+      title: problem?.title || response.statusText || 'El servidor no responde bien: intenta de nuevo en un momento',
       status: problem?.status ?? response.status,
       code: problem?.code ?? 'INTERNAL',
       detail: problem?.detail,
@@ -122,6 +169,7 @@ export const api = {
   get: <T>(path: string, signal?: AbortSignal) => request<T>(path, { signal }),
   post: <T>(path: string, body?: unknown) => request<T>(path, { method: 'POST', body }),
   patch: <T>(path: string, body?: unknown) => request<T>(path, { method: 'PATCH', body }),
+  put: <T>(path: string, body?: unknown) => request<T>(path, { method: 'PUT', body }),
   del: <T>(path: string) => request<T>(path, { method: 'DELETE' }),
   download,
 };

@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { Pool } from 'pg';
+import { CENTRO } from './coordenadas';
 
 /**
  * Prueba de extremo a extremo del despacho, contra la API en marcha.
@@ -26,7 +27,6 @@ const DRIVERS = [
 ];
 
 const PIN = '4821';
-const CENTRO = { lat: 5.7803, lng: -73.1142 };
 
 interface Json {
   [key: string]: unknown;

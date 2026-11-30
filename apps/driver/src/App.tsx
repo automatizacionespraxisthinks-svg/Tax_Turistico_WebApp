@@ -1,10 +1,11 @@
+import type { AvisoDeDocumentos, ExcepcionDeDocumentos } from './components/AvisosDeDocumentos';
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { MotionConfig, motion } from 'motion/react';
 import { Wifi, WifiOff } from 'lucide-react';
 import type { Oleada, Point } from '@tax/shared';
 import { haversineKm } from '@tax/shared';
-import { cn, screenTransition } from '@tax/ui';
+import { BANDA_DE_ESTADO, cn, screenTransition } from '@tax/ui';
 import { TopStatus } from './components/Chrome';
 import { Acceso } from './screens/Acceso';
 import { Turno } from './screens/Turno';
@@ -56,7 +57,12 @@ interface DriverSessionResponse {
   driver: { id: string; code: string; name: string };
   /** Turno abierto, si lo hay: decide si la PWA arranca en espera o fuera. */
   shift: { shiftId: string; plate: string; startedAt: string; paused: boolean } | null;
+  /** Por qué se le cerró el turno solo (sin ubicación); de una API vieja no llega. */
+  turnoCerrado?: string | null;
   totals: { rides: number };
+  /** Documentos vencidos o por vencer; de una API sin actualizar no llega. */
+  avisos?: AvisoDeDocumentos[];
+  excepciones?: ExcepcionDeDocumentos[];
   rules?: {
     minRideMinutes: number;
     /** Radio de «Llegué», en metros. */
@@ -80,6 +86,9 @@ export function App() {
   // carrera o su turno, no la pantalla de acceso.
   const [session, dispatch] = useReducer(sessionReducer, undefined, estadoInicial);
   const [notice, setNotice] = useState<string>();
+  /** Licencia, SOAT o técnico-mecánica vencidos o por vencer: se le avisa al entrar. */
+  const [documentos, setDocumentos] = useState<AvisoDeDocumentos[]>([]);
+  const [excepciones, setExcepciones] = useState<ExcepcionDeDocumentos[]>([]);
   const [push, setPush] = useState<PushState>(() => pushSupport());
   /**
    * Quién tiene la sesión y en qué carro, según la API. Con un celular que
@@ -110,6 +119,9 @@ export function App() {
   }, [session.phase]);
 
   /* --- estado al abrir: el socket solo trae lo que pase de ahora en adelante */
+  /** El aviso de cierre automático que ya se mostró, para no repetirlo. */
+  const cierreMostrado = useRef<string | null>(null);
+
   const restore = useCallback(async () => {
     if (!storedToken()) return;
 
@@ -117,10 +129,20 @@ export function App() {
       const me = await api.get<DriverSessionResponse>('/v1/driver/rides/me');
       const shiftStartedAt = me.shift ? new Date(me.shift.startedAt).getTime() : null;
 
+      // El turno se le cerró solo con la aplicación cerrada (30/11/2026): se
+      // le dice por qué al volver, una vez, en vez de un «fuera de turno» mudo.
+      if (!me.shift && me.turnoCerrado && cierreMostrado.current !== me.turnoCerrado) {
+        cierreMostrado.current = me.turnoCerrado;
+        setNotice(me.turnoCerrado);
+      }
+      if (me.shift) cierreMostrado.current = null;
+
       // Antes de cualquier `dispatch`: el efecto del GPS puede crear el
       // vigilante en ese mismo ciclo y tiene que leer ya la cadencia buena.
       if (me.rules?.positionSeconds) cadencia.current = me.rules.positionSeconds;
       setConductor({ code: me.driver.code, name: me.driver.name });
+      setDocumentos(me.avisos ?? []);
+      setExcepciones(me.excepciones ?? []);
       setQueueOwner(me.driver.code);
       /*
        * Con turno abierto y el permiso ya dado, la suscripción se vuelve a
@@ -214,7 +236,10 @@ export function App() {
          */
         dispatch({ type: 'logged_out' });
         setNotice(
-          'Tu sesión no está activa: puede que hayas entrado en otro celular, o que la oficina pausara tu acceso. Entra de nuevo o llama a la oficina.',
+          // Suspendido: el servidor dice hasta cuándo, y eso es lo que importa.
+          error.message.startsWith('Está suspendido')
+            ? error.message
+            : 'Tu sesión no está activa: puede que hayas entrado en otro celular, o que la oficina pausara tu acceso. Entra de nuevo o llama a la oficina.',
         );
       } else if (error instanceof ApiError && error.isRetryable) {
         /*
@@ -321,6 +346,13 @@ export function App() {
    * valor último sin que el socket se entere de nada.
    */
   const sesionViva = useRef(session);
+  /**
+   * La carrera que este conductor está aceptando. El servidor retira la oferta
+   * de todos en cuanto alguien la acepta, y ese aviso llega antes que la
+   * respuesta de su propia aceptación: sin esto, al que la tomó le decía
+   * «Otro conductor tomó la carrera».
+   */
+  const aceptando = useRef<string | null>(null);
   useEffect(() => {
     sesionViva.current = session;
   }, [session]);
@@ -350,6 +382,7 @@ export function App() {
         // Llega a todos los conductores; solo importa si es la que se está
         // mirando ahora mismo.
         const actual = sesionViva.current;
+        if (aceptando.current === rideId) return;
         if (actual.phase === 'offer' && actual.offer?.rideId === rideId) {
           dispatch({ type: 'offer_rejected' });
           setNotice('Otro conductor tomó la carrera.');
@@ -367,6 +400,7 @@ export function App() {
         setNotice(motivo);
         void restore();
       },
+      onAviso: (aviso) => setNotice(`${aviso.titulo}. ${aviso.cuerpo}`),
       onSessionClosed: (motivo) => {
         // Esta credencial no vuelve a servir: se borra y se pide entrar.
         storeToken(null);
@@ -382,8 +416,18 @@ export function App() {
 
   /* --- posición: solo con turno abierto ------------------------------------ */
   useEffect(() => {
+    /*
+     * La oferta y el resumen también son turno (30/11/2026). Antes el GPS se
+     * apagaba en las dos: quien dejaba el celular en «Carrera finalizada» no
+     * mandaba ubicación y a los veinte minutos se le cerraba el turno, y cada
+     * oferta destruía el vigilante y perdía su última lectura buena.
+     */
     const onShift =
-      session.phase === 'available' || session.phase === 'paused' || session.phase === 'ride';
+      session.phase === 'available' ||
+      session.phase === 'paused' ||
+      session.phase === 'ride' ||
+      session.phase === 'offer' ||
+      session.phase === 'summary';
 
     if (!onShift) {
       positionWatcher.current?.stop();
@@ -393,6 +437,7 @@ export function App() {
 
     positionWatcher.current ??= watchPosition({
       onError: setNotice,
+      onRejected: () => void restore(),
       intervals: () => cadencia.current,
       onPosition: (punto) => {
         const destino = puntoDeRecogida.current;
@@ -400,14 +445,16 @@ export function App() {
       },
     });
     positionWatcher.current.setRideId(session.phase === 'ride' ? session.offer?.rideId : undefined);
+  }, [session.phase, session.offer?.rideId, restore]);
 
-    return () => {
-      if (session.phase === 'off_shift' || session.phase === 'login') {
-        positionWatcher.current?.stop();
-        positionWatcher.current = undefined;
-      }
-    };
-  }, [session.phase, session.offer?.rideId]);
+  // Al desmontar la aplicación, el GPS se suelta.
+  useEffect(
+    () => () => {
+      positionWatcher.current?.stop();
+      positionWatcher.current = undefined;
+    },
+    [],
+  );
 
   const yendoAlPunto =
     session.phase === 'ride' &&
@@ -447,7 +494,11 @@ export function App() {
   /* --- la pantalla no se apaga mientras haya turno (Wake Lock API) -------- */
 
   const enTurno =
-    session.phase === 'available' || session.phase === 'paused' || session.phase === 'ride';
+    session.phase === 'available' ||
+    session.phase === 'paused' ||
+    session.phase === 'ride' ||
+    session.phase === 'offer' ||
+    session.phase === 'summary';
 
   /*
    * Antes solo durante la carrera; ahora todo el turno, y es lo que sostiene
@@ -675,6 +726,13 @@ export function App() {
     <MotionConfig reducedMotion="user">
       <div className="relative mx-auto flex h-dvh max-w-md flex-col overflow-hidden bg-canvas">
         <TopStatus
+          franja={
+            session.phase === 'offer'
+              ? BANDA_DE_ESTADO.NOTIFIED
+              : session.phase === 'ride'
+                ? BANDA_DE_ESTADO[session.rideStatus]
+                : undefined
+          }
           online={enLinea}
           queued={session.queued}
           notice={notice}
@@ -730,6 +788,8 @@ export function App() {
         >
             {session.phase === 'off_shift' || session.phase === 'available' || session.phase === 'paused' ? (
               <Turno
+                documentos={documentos}
+                excepciones={excepciones}
                 session={session}
                 conductor={conductor}
                 placaDelTurno={placaDelTurno}
@@ -770,7 +830,8 @@ export function App() {
             {session.phase === 'offer' && session.offer ? (
               <Oferta
                 offer={session.offer}
-                onAccept={() =>
+                onAccept={() => {
+                  aceptando.current = rideId ?? null;
                   void directo(
                     `/v1/driver/rides/${rideId}/accept`,
                     () => {
@@ -780,17 +841,28 @@ export function App() {
                     },
                     undefined,
                     'Sin señal: la carrera NO quedó aceptada. Inténtalo de nuevo antes de que venza.',
-                  )
-                }
+                  ).finally(() => {
+                    aceptando.current = null;
+                    // Si no quedó suya porque otro la tomó primero, la oferta ya no sirve.
+                    const actual = sesionViva.current;
+                    if (actual.phase === 'offer' && actual.offer?.rideId === rideId) void restore();
+                  });
+                }}
                 onReject={() =>
-                  // Sin señal se rechaza igual en la pantalla: la oferta vence sola.
-                  void directo(`/v1/driver/rides/${rideId}/reject`, () => dispatch({ type: 'offer_rejected' })).then(
+                  // Mientras se acepta no se rechaza: si el aceptar llega
+                  // después, la pantalla quedaría en una carrera sin datos.
+                  aceptando.current
+                    ? undefined
+                    : // Sin señal se rechaza igual en la pantalla: la oferta vence sola.
+                      void directo(`/v1/driver/rides/${rideId}/reject`, () => dispatch({ type: 'offer_rejected' })).then(
                     () => {
                       if (sesionViva.current.phase === 'offer') dispatch({ type: 'offer_rejected' });
                     },
                   )
                 }
-                onExpire={() => dispatch({ type: 'offer_expired' })}
+                onExpire={() => {
+                  if (!aceptando.current) dispatch({ type: 'offer_expired' });
+                }}
               />
             ) : null}
 
@@ -830,12 +902,23 @@ export function App() {
                    * ya cambió. Sin señal se le dice, y que llame a la oficina.
                    */
                   try {
-                    await api.post(`/v1/driver/rides/${rideId}/cancel`, {
-                      motivo,
-                      detalle,
-                      at: positionWatcher.current?.last(),
-                    });
+                    const cancelada = await api.post<{ sancion?: { minutos: number; hasta: string } | null }>(
+                      `/v1/driver/rides/${rideId}/cancel`,
+                      { motivo, detalle, at: positionWatcher.current?.last() },
+                    );
                     const code = session.offer?.code;
+                    if (cancelada?.sancion) {
+                      // Sancionado: el turno ya quedó cerrado en el servidor.
+                      const vuelve = new Date(cancelada.sancion.hasta).toLocaleTimeString('es-CO', {
+                        hour: 'numeric',
+                        minute: '2-digit',
+                      });
+                      dispatch({ type: 'logged_out' });
+                      setNotice(
+                        `Quedó suspendido ${cancelada.sancion.minutos} minutos por cancelar la carrera ${code ?? ''} que ya había aceptado. Puede volver a entrar a las ${vuelve}.`,
+                      );
+                      return null;
+                    }
                     dispatch({ type: 'back_to_available' });
                     setNotice(
                       motivo === 'cliente_no_aparece'
@@ -858,7 +941,12 @@ export function App() {
               <Resumen
                 offer={session.offer}
                 session={session}
-                onContinue={() => dispatch({ type: 'back_to_available' })}
+                onContinue={() => {
+                  dispatch({ type: 'back_to_available' });
+                  // Que lo diga el servidor: el turno pudo cerrarse mientras
+                  // el conductor miraba el resumen.
+                  void restore();
+                }}
               />
             ) : null}
         </motion.div>

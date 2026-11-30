@@ -1,3 +1,4 @@
+import { MEDIO_DE_PAGO_LABEL } from '@tax/shared';
 import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Camera, Flag, LocateFixed, Lock, Navigation, Phone, UserCheck, X } from 'lucide-react';
@@ -9,6 +10,7 @@ import { ActionBar, AddressBlock, Screen } from '../components/Chrome';
 import { MedioDePago } from '../components/MedioDePago';
 import { AvisoDeUbicacion, IrConMapas } from '../components/IrConMapas';
 import { CancelarCarrera } from '../components/CancelarCarrera';
+import { AvisoDeCambio } from '../components/AvisoDeCambio';
 import { api } from '../api/client';
 import type { OfferedRide } from '../state/session';
 
@@ -20,7 +22,7 @@ const STEPS: ActiveStatus[] = ['ASSIGNED', 'DRIVER_ARRIVED', 'IN_PROGRESS'];
  * Carrera en curso: un solo botón grande por estado.
  *
  * El botón, la píldora y la barra llevan el color del estado en el tablero
- * del panel: azul en camino, rojo en el lugar —el botón «Pasajero a bordo»—
+ * del panel: negro en camino, rojo en el lugar —el botón «Pasajero a bordo»—
  * y verde en curso —«Finalizar»—. La empresa lo cambió así después de la
  * HU-UI-01, que dejaba el del lugar en azul.
  *
@@ -72,6 +74,12 @@ export function Carrera({
   return (
     <>
       <Screen className="gap-4">
+        {/* El cliente cambió la dirección o agregó una indicación (30/11/2026).
+            Con el pasajero a bordo ya no importa. */}
+        {status !== 'IN_PROGRESS' ? (
+          <AvisoDeCambio cambio={offer.cambioDeDireccion} direccion={offer.pickupText} referencia={offer.pickupReference} />
+        ) : null}
+
         <Progress stepIndex={stepIndex} status={status} />
 
         <div className="flex items-center justify-between gap-3">
@@ -93,7 +101,7 @@ export function Carrera({
           </div>
         ) : (
           // Con el pasajero a bordo lo que importa es cómo va a pagar.
-          <MedioDePago electronico={offer.pagoElectronico} grande />
+          <MedioDePago electronico={offer.pagoElectronico} medio={offer.medioPago} servicio={offer.servicio} grande />
         )}
 
         {/* La foto solo mientras va a recogerlo: después ya no le sirve, y
@@ -102,7 +110,8 @@ export function Carrera({
           <FotoDelLugar rideId={offer.rideId} version={offer.pickupPhotoAt} />
         ) : null}
 
-        {status !== 'IN_PROGRESS' && conPunto ? (
+        {/* La distancia solo sirve mientras va en camino: ya en el punto, sobra. */}
+        {status === 'ASSIGNED' && conPunto ? (
           <div
             className={cn(
               'flex items-center gap-3 rounded-lg border px-4 py-3.5',
@@ -161,8 +170,9 @@ export function Carrera({
           {status !== 'IN_PROGRESS' ? (
             <p className="mt-3 border-t border-line pt-3 text-lg text-ink-secondary">
               Paga con{' '}
-              <span className={cn('font-semibold', offer.pagoElectronico ? 'text-brand' : 'text-ink')}>
-                {offer.pagoElectronico ? 'pago electrónico' : 'efectivo'}
+              <span className={cn('font-semibold', offer.pagoElectronico ? 'text-brand-ink' : 'text-ink')}>
+                {MEDIO_DE_PAGO_LABEL[offer.medioPago ?? (offer.pagoElectronico ? 'electronico' : 'efectivo')] ??
+                  (offer.pagoElectronico ? 'Pago electrónico' : 'Efectivo')}
               </span>
             </p>
           ) : null}
@@ -217,7 +227,7 @@ export function Carrera({
         ) : null}
 
         {/* Solo antes de recoger al cliente: con él a bordo, se termina. */}
-        {status !== 'IN_PROGRESS' ? <CancelarCarrera code={offer.code} onConfirmar={onCancel} /> : null}
+        {status !== 'IN_PROGRESS' ? <CancelarCarrera code={offer.code} yaLlego={status === 'DRIVER_ARRIVED'} onConfirmar={onCancel} /> : null}
       </ActionBar>
     </>
   );

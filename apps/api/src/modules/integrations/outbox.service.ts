@@ -73,7 +73,10 @@ export class OutboxService {
   async notify(eventIds: string[]): Promise<void> {
     await Promise.all(
       eventIds.map((eventId) =>
-        this.queue.add('deliver', { eventId }, { jobId: eventId, removeOnComplete: true }),
+        // `removeOnFail`: un intento fallido no puede quedarse con este id en
+        // Redis, o el barrido de reintentos lo vería «duplicado» y no lo
+        // encolaría nunca más (30/11/2026).
+        this.queue.add('deliver', { eventId }, { jobId: eventId, removeOnComplete: true, removeOnFail: true }),
       ),
     );
   }
@@ -117,7 +120,13 @@ export class OutboxService {
     await this.queue.add(
       'deliver',
       { eventId },
-      { jobId: `${eventId}:${attempts}`, delay: delaySeconds * 1000, removeOnComplete: true },
+      /*
+       * Sin «:» en el id (30/11/2026). BullMQ rechaza un id propio con dos
+       * puntos («Custom Id cannot contain :»), así que tras el primer fallo
+       * de n8n el reintento nunca se encolaba: el evento quedaba pendiente
+       * para siempre y el cliente sin su aviso hasta revivirlo a mano.
+       */
+      { jobId: `${eventId}-r${attempts}`, delay: delaySeconds * 1000, removeOnComplete: true, removeOnFail: true },
     );
 
     return 'retry';

@@ -6,7 +6,7 @@
 @source '../../../packages/ui/src';
 @source './';
 
-/* Zoom del mapa en el azul de marca con los íconos en blanco (HU-UI-01). Los
+/* Zoom del mapa en el azul de marca con los íconos en blanco. Los
    controles los dibuja MapLibre con su propia hoja; `.mapa-marca` gana en
    especificidad sin tener que cargarla antes ni usar !important. */
 .mapa-marca .maplibregl-ctrl-group {

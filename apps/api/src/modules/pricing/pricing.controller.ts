@@ -1,11 +1,13 @@
-import { Body, Controller, Get, Inject, Param, ParseUUIDPipe, Patch, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Inject, Param, ParseUUIDPipe, Patch, Post, Req, UseGuards } from '@nestjs/common';
 import type { FastifyRequest } from 'fastify';
 import { desc, eq } from 'drizzle-orm';
 import {
+  ajustesDespachoSchema,
   cambiosLugarSchema,
   cambiosZonaSchema,
   nuevaZonaSchema,
   nuevoLugarSchema,
+  type AjustesDespacho,
   type CambiosLugar,
   type CambiosZona,
   type NuevaZona,
@@ -83,6 +85,13 @@ export class AdminPricingController {
     return this.catalogo.cambiarZona(zoneId, body, actorDe(request));
   }
 
+  /** Quita una zona; las carreras que ya tuvo siguen en los reportes. */
+  @Delete('zones/:zoneId')
+  @RequierePermiso('zonas.gestionar')
+  removeZone(@Req() request: FastifyRequest, @Param('zoneId', ParseUUIDPipe) zoneId: string) {
+    return this.catalogo.quitarZona(zoneId, actorDe(request));
+  }
+
   @Post('places')
   @RequierePermiso('lugares.gestionar')
   createPlace(@Req() request: FastifyRequest, @Body(zodBody(nuevoLugarSchema)) body: NuevoLugar) {
@@ -110,6 +119,25 @@ export class AdminPricingController {
       polygon: zone.polygon,
       esReferencia: zone.esReferencia,
     }));
+  }
+
+  /** Los ajustes del despacho de toda la ciudad, para la tarjeta del panel. */
+  @Get('dispatch')
+  dispatchSettings() {
+    return this.zonesService.ajustesDespacho();
+  }
+
+  /**
+   * Cambiarlos cambia a quién se le avisa cada carrera: es de quien gestiona
+   * zonas, como antes lo eran las oleadas de cada zona.
+   */
+  @Patch('dispatch')
+  @RequierePermiso('zonas.gestionar')
+  updateDispatchSettings(
+    @Req() request: FastifyRequest,
+    @Body(zodBody(ajustesDespachoSchema)) body: AjustesDespacho,
+  ) {
+    return this.catalogo.cambiarAjustesDespacho(body, actorDe(request));
   }
 
   /** Catálogo de lugares, ordenado por uso: los más resueltos arriba. */

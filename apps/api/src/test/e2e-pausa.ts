@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { CENTRO } from './coordenadas';
 
 /**
  * La pausa del turno, de extremo a extremo.
@@ -28,7 +29,6 @@ const APARTADOS = [
 ];
 
 const PIN = '4821';
-const CENTRO = { lat: 5.7803, lng: -73.1142 };
 
 interface Json {
   [key: string]: unknown;

@@ -1,11 +1,19 @@
+import { capacidadesValidas, esMedioElectronico, type Capacidad } from '@tax/shared';
 import { randomInt } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { uuidv7 } from 'uuidv7';
-import type { VehicleType } from '@tax/shared';
-import { ACTIVE_RIDE_STATUSES, finDeSuspension, sigueSuspendido } from '@tax/shared';
+import type { CampoExtra, VehicleType } from '@tax/shared';
+import {
+  ACTIVE_RIDE_STATUSES,
+  MAX_CAMPOS_EXTRA,
+  finDeSuspension,
+  sigueSuspendido,
+  valorDeCampoExtraValido,
+} from '@tax/shared';
 import { DB, type Database } from '../../db/db.module';
 import {
+  camposExtra,
   driverDevices,
   driverPositions,
   drivers,
@@ -17,7 +25,8 @@ import {
 } from '../../db/schema';
 import { AppError } from '../../common/problem';
 import { isUniqueViolation } from '../../common/pg-errors';
-import { hashSecret } from '../../common/crypto';
+import { decryptColumn, documentHash, encryptColumn, hashSecret } from '../../common/crypto';
+import { loadEnv } from '../../config/env';
 import { RealtimeGateway } from '../../realtime/realtime.gateway';
 import { AuditService } from '../audit/audit.service';
 import { FleetService } from './fleet.service';
@@ -49,6 +58,8 @@ export interface NuevoConductor {
   code: string;
   name: string;
   phone: string;
+  /** La cédula, solo dígitos; opcional al dar de alta. */
+  cedula?: string;
   /**
    * Los vehículos que podrá manejar, elegidos de los dados de alta
    * (18/11/2026). Es lo que usa el panel.
@@ -70,10 +81,71 @@ export interface NuevoVehiculo {
 }
 
 export interface CambiosVehiculo {
+  /** Corregir la placa: se digitó mal, o el carro cambió de placa. */
+  plate?: string;
   internalNumber?: string | null;
   type?: VehicleType;
   capacity?: number;
   active?: boolean;
+  brand?: string | null;
+  modelYear?: number | null;
+  ownerName?: string | null;
+  /** El celular del propietario y los números de los documentos: opcionales. */
+  ownerPhone?: string | null;
+  soatNumber?: string | null;
+  rtoNumber?: string | null;
+  /* La ficha completa del vehículo (29/11/2026). */
+  fuel?: string | null;
+  engineNumber?: string | null;
+  chassisNumber?: string | null;
+  weightKg?: number | null;
+  registeredOn?: string | null;
+  /** La cédula del propietario, solo dígitos; nula la borra. Va cifrada. */
+  ownerCedula?: string | null;
+  /** `AAAA-MM-DD`, o nulo para borrarla. */
+  soatExpiresOn?: string | null;
+  rtoExpiresOn?: string | null;
+  /** Campos adicionales, por id del campo; vacío borra el valor. */
+  extra?: Record<string, string>;
+}
+
+/**
+ * Para la bitácora: la dirección, la fecha de nacimiento y el contacto de
+ * emergencia se dicen como «registrado» o vacío, nunca con su valor. La
+ * bitácora es de solo inserción, y al eliminar a un conductor sus datos
+ * personales tienen que desaparecer de verdad.
+ */
+function sinDatosDeLaCasa<T extends Record<string, unknown>>(fila: T): Record<string, unknown> {
+  const copia: Record<string, unknown> = { ...fila };
+  for (const campo of ['address', 'birthDate', 'emergencyName', 'emergencyPhone']) {
+    if (campo in copia) copia[campo] = copia[campo] ? 'registrado' : null;
+  }
+  return copia;
+}
+
+export interface CambiosConductor {
+  name?: string;
+  phone?: string | null;
+  active?: boolean;
+  esPrueba?: boolean;
+  aceptaPagoElectronico?: boolean;
+  /** Los medios de pago que recibe y los servicios que presta: la lista entera. */
+  capacidades?: Capacidad[];
+  /** La cédula, solo dígitos. No se puede dejar vacía una vez puesta. */
+  cedula?: string;
+  /** `AAAA-MM-DD`, o nulo para borrarla. */
+  licenseExpiresOn?: string | null;
+  licenseRestriction?: string | null;
+  /* La ficha completa (29/11/2026): todo opcional; vacío o nulo lo borra. */
+  licenseNumber?: string | null;
+  licenseCategory?: string | null;
+  address?: string | null;
+  /** `AAAA-MM-DD`. */
+  birthDate?: string | null;
+  emergencyName?: string | null;
+  emergencyPhone?: string | null;
+  /** Campos adicionales, por id del campo; vacío borra el valor. */
+  extra?: Record<string, string>;
 }
 
 const capacidadPorTipo = (tipo: VehicleType) => (tipo === 'van' ? 8 : tipo === 'camioneta' ? 5 : 4);
@@ -119,6 +191,12 @@ export class FleetAdminService {
     // lo protege no es la longitud sino el bloqueo a los cinco intentos.
     const pin = String(randomInt(1000, 10000));
     const id = uuidv7();
+    // La cédula va cifrada, con su huella para no repetirla entre conductores.
+    const clave = loadEnv().ENCRYPTION_KEY;
+    const cedula = input.cedula?.replace(/\D/g, '');
+    const documento = cedula
+      ? { documentEncrypted: encryptColumn(clave, cedula), documentHash: documentHash(clave, cedula) }
+      : {};
 
     try {
       await this.db.transaction(async (tx) => {
@@ -140,6 +218,7 @@ export class FleetAdminService {
           name: input.name.trim(),
           phone: input.phone.trim(),
           pinHash: await hashSecret(pin),
+          ...documento,
         });
 
         const placas = await this.vincular(tx as unknown as Database, id, vehicleIds);
@@ -168,6 +247,9 @@ export class FleetAdminService {
           `El código ${code} ya está en uso o perteneció a un conductor eliminado. Usa otro.`,
         );
       }
+      if (isUniqueViolation(error, 'drivers_document_hash_key')) {
+        throw new AppError('VALIDATION_FAILED', 'Esa cédula ya es de otro conductor.');
+      }
       throw error;
     }
 
@@ -177,18 +259,13 @@ export class FleetAdminService {
 
   /* ------------------------------------------------------------ cambios */
 
-  /** Cambia nombre, teléfono, si sigue trabajando o si es una cuenta de prueba. */
-  async updateDriver(
-    driverId: string,
-    cambios: {
-      name?: string;
-      phone?: string | null;
-      active?: boolean;
-      esPrueba?: boolean;
-      aceptaPagoElectronico?: boolean;
-    },
-    actor: AdminActor,
-  ): Promise<void> {
+  /**
+   * Cambia los datos de un conductor: nombre, teléfono, cédula, licencia,
+   * campos adicionales, si sigue trabajando o si es una cuenta de prueba.
+   *
+   * La cédula se guarda cifrada y en la bitácora no queda: solo que se cambió.
+   */
+  async updateDriver(driverId: string, cambios: CambiosConductor, actor: AdminActor): Promise<void> {
     await this.exigirVigente(driverId);
     const [antes] = await this.db
       .select({
@@ -198,6 +275,16 @@ export class FleetAdminService {
         active: drivers.active,
         esPrueba: drivers.esPrueba,
         aceptaPagoElectronico: drivers.aceptaPagoElectronico,
+        capacidades: drivers.capacidades,
+        licenseExpiresOn: drivers.licenseExpiresOn,
+        licenseRestriction: drivers.licenseRestriction,
+        licenseNumber: drivers.licenseNumber,
+        licenseCategory: drivers.licenseCategory,
+        address: drivers.address,
+        birthDate: drivers.birthDate,
+        emergencyName: drivers.emergencyName,
+        emergencyPhone: drivers.emergencyPhone,
+        extra: drivers.extra,
       })
       .from(drivers)
       .where(eq(drivers.id, driverId))
@@ -205,13 +292,49 @@ export class FleetAdminService {
 
     if (!antes) throw new AppError('NOT_FOUND', 'El conductor no existe');
 
+    /*
+     * Las capacidades mandan sobre la marca vieja de «pago electrónico»: si
+     * llega la lista, la marca queda en lo que la lista diga. El interruptor
+     * de antes (sin lista) sigue valiendo para un panel sin actualizar.
+     *
+     * Salvo en un caso: quien traía la marca vieja y todavía no tiene ningún
+     * medio anotado (todos, el día de la actualización). Marcarle solo
+     * «Mascotas» no puede quitarle el pago electrónico que ya recibía; la
+     * marca se le va cuando se le anote y luego se le quite un medio.
+     */
+    const capacidades = cambios.capacidades ? capacidadesValidas(cambios.capacidades) : antes.capacidades;
+    const soloMarcaVieja = antes.aceptaPagoElectronico && !antes.capacidades.some(esMedioElectronico);
+    const aceptaElectronico = cambios.capacidades
+      ? capacidades.some(esMedioElectronico) || soloMarcaVieja
+      : (cambios.aceptaPagoElectronico ?? antes.aceptaPagoElectronico);
+
+    // Lo que no viene se queda como estaba; lo que viene vacío o nulo se borra.
+    const opcional = (nuevo: string | null | undefined, actual: string | null) =>
+      nuevo === undefined ? actual : nuevo?.trim() || null;
     const despues = {
+      licenseNumber: opcional(cambios.licenseNumber, antes.licenseNumber),
+      licenseCategory: opcional(cambios.licenseCategory, antes.licenseCategory)?.toUpperCase() ?? null,
+      address: opcional(cambios.address, antes.address),
+      birthDate: cambios.birthDate === undefined ? antes.birthDate : cambios.birthDate,
+      emergencyName: opcional(cambios.emergencyName, antes.emergencyName),
+      emergencyPhone: opcional(cambios.emergencyPhone, antes.emergencyPhone),
       name: cambios.name?.trim() ?? antes.name,
       phone: cambios.phone?.trim() ?? antes.phone,
       active: cambios.active ?? antes.active,
       esPrueba: cambios.esPrueba ?? antes.esPrueba,
-      aceptaPagoElectronico: cambios.aceptaPagoElectronico ?? antes.aceptaPagoElectronico,
+      aceptaPagoElectronico: aceptaElectronico,
+      capacidades,
+      licenseExpiresOn: cambios.licenseExpiresOn === undefined ? antes.licenseExpiresOn : cambios.licenseExpiresOn,
+      licenseRestriction:
+        cambios.licenseRestriction === undefined ? antes.licenseRestriction : cambios.licenseRestriction?.trim() || null,
+      extra: cambios.extra ? await this.extraValidado('conductor', antes.extra, cambios.extra) : antes.extra,
     };
+    // La cédula va aparte: cifrada, con su huella para no repetirla.
+    const clave = loadEnv().ENCRYPTION_KEY;
+    const cedula = cambios.cedula?.replace(/\D/g, '');
+    const documento = cedula
+      ? { documentEncrypted: encryptColumn(clave, cedula), documentHash: documentHash(clave, cedula) }
+      : {};
     const accion =
       despues.active === false && antes.active
         ? 'Desactivó un conductor'
@@ -219,33 +342,44 @@ export class FleetAdminService {
           ? despues.esPrueba
             ? 'Marcó un conductor como cuenta de prueba'
             : 'Quitó la marca de prueba a un conductor'
-          : despues.aceptaPagoElectronico !== antes.aceptaPagoElectronico
-            ? despues.aceptaPagoElectronico
-              ? 'Habilitó los pagos electrónicos a un conductor'
-              : 'Quitó los pagos electrónicos a un conductor'
-            : 'Editó un conductor';
+          : despues.capacidades.join() !== antes.capacidades.join()
+            ? 'Cambió los medios de pago y servicios de un conductor'
+            : despues.aceptaPagoElectronico !== antes.aceptaPagoElectronico
+              ? despues.aceptaPagoElectronico
+                ? 'Habilitó los pagos electrónicos a un conductor'
+                : 'Quitó los pagos electrónicos a un conductor'
+              : 'Editó un conductor';
 
-    await this.db.transaction(async (tx) => {
-      await tx
-        .update(drivers)
-        .set({ ...despues, updatedAt: new Date() })
-        .where(eq(drivers.id, driverId));
+    try {
+      await this.db.transaction(async (tx) => {
+        await tx
+          .update(drivers)
+          .set({ ...despues, ...documento, updatedAt: new Date() })
+          .where(eq(drivers.id, driverId));
 
-      await this.audit.record(
-        {
-          actorId: actor.id,
-          actorName: actor.name,
-          role: actor.role,
-          action: accion,
-          entity: 'drivers',
-          entityId: antes.code,
-          before: antes,
-          after: despues,
-          ip: actor.ip,
-        },
-        tx as unknown as Database,
-      );
-    });
+        await this.audit.record(
+          {
+            actorId: actor.id,
+            actorName: actor.name,
+            role: actor.role,
+            action: accion,
+            entity: 'drivers',
+            entityId: antes.code,
+            // Ni la cédula ni los datos de la casa quedan en la bitácora, que
+            // no se borra: solo que se cambiaron.
+            before: sinDatosDeLaCasa(antes),
+            after: cedula ? { ...sinDatosDeLaCasa(despues), cedula: 'actualizada' } : sinDatosDeLaCasa(despues),
+            ip: actor.ip,
+          },
+          tx as unknown as Database,
+        );
+      });
+    } catch (error) {
+      if (isUniqueViolation(error, 'drivers_document_hash_key')) {
+        throw new AppError('VALIDATION_FAILED', 'Esa cédula ya es de otro conductor.');
+      }
+      throw error;
+    }
 
     /*
      * Desactivar no interrumpe una carrera en curso, y es deliberado: dejar a
@@ -559,6 +693,12 @@ export class FleetAdminService {
             phone: null,
             licenseExpiresOn: null,
             licenseRestriction: null,
+            licenseNumber: null,
+            licenseCategory: null,
+            address: null,
+            birthDate: null,
+            emergencyName: null,
+            emergencyPhone: null,
             // No es un hash válido: ningún PIN puede coincidir con él.
             pinHash: '!eliminado',
             suspendidoHasta: null,
@@ -779,28 +919,74 @@ export class FleetAdminService {
         type: vehicles.type,
         capacity: vehicles.capacity,
         active: vehicles.active,
+        brand: vehicles.brand,
+        modelYear: vehicles.modelYear,
+        ownerName: vehicles.ownerName,
+        ownerPhone: vehicles.ownerPhone,
+        soatNumber: vehicles.soatNumber,
+        rtoNumber: vehicles.rtoNumber,
+        fuel: vehicles.fuel,
+        engineNumber: vehicles.engineNumber,
+        chassisNumber: vehicles.chassisNumber,
+        weightKg: vehicles.weightKg,
+        registeredOn: vehicles.registeredOn,
+        soatExpiresOn: vehicles.soatExpiresOn,
+        rtoExpiresOn: vehicles.rtoExpiresOn,
+        extra: vehicles.extra,
       })
       .from(vehicles)
       .where(eq(vehicles.id, vehicleId))
       .limit(1);
     if (!antes) throw new AppError('NOT_FOUND', 'El vehículo no existe');
 
+    // Lo que no viene se queda como estaba; lo que viene vacío o nulo se borra.
+    const texto = (nuevo: string | null | undefined, actual: string | null) =>
+      nuevo === undefined ? actual : nuevo?.trim() || null;
     const despues = {
-      internalNumber: cambios.internalNumber === undefined ? antes.internalNumber : cambios.internalNumber?.trim() || null,
+      plate: cambios.plate?.trim().toUpperCase().replace(/[^A-Z0-9]/g, '') || antes.plate,
+      internalNumber: texto(cambios.internalNumber, antes.internalNumber),
       type: cambios.type ?? antes.type,
       capacity: cambios.capacity ?? antes.capacity,
       active: cambios.active ?? antes.active,
+      brand: texto(cambios.brand, antes.brand),
+      modelYear: cambios.modelYear === undefined ? antes.modelYear : cambios.modelYear,
+      ownerName: texto(cambios.ownerName, antes.ownerName),
+      ownerPhone: texto(cambios.ownerPhone, antes.ownerPhone),
+      soatNumber: texto(cambios.soatNumber, antes.soatNumber),
+      rtoNumber: texto(cambios.rtoNumber, antes.rtoNumber),
+      fuel: texto(cambios.fuel, antes.fuel),
+      engineNumber: texto(cambios.engineNumber, antes.engineNumber),
+      chassisNumber: texto(cambios.chassisNumber, antes.chassisNumber),
+      weightKg: cambios.weightKg === undefined ? antes.weightKg : cambios.weightKg,
+      registeredOn: cambios.registeredOn === undefined ? antes.registeredOn : cambios.registeredOn,
+      soatExpiresOn: cambios.soatExpiresOn === undefined ? antes.soatExpiresOn : cambios.soatExpiresOn,
+      rtoExpiresOn: cambios.rtoExpiresOn === undefined ? antes.rtoExpiresOn : cambios.rtoExpiresOn,
+      extra: cambios.extra ? await this.extraValidado('vehiculo', antes.extra, cambios.extra) : antes.extra,
     };
     const accion =
       despues.active !== antes.active
         ? despues.active
           ? 'Activó un vehículo'
           : 'Desactivó un vehículo'
-        : 'Editó un vehículo';
+        : despues.plate !== antes.plate
+          ? 'Corrigió la placa de un vehículo'
+          : 'Editó un vehículo';
 
     try {
       await this.db.transaction(async (tx) => {
-        await tx.update(vehicles).set({ ...despues, updatedAt: new Date() }).where(eq(vehicles.id, vehicleId));
+        // La cédula del propietario va cifrada y no entra en la bitácora.
+        const cedulaDelPropietario =
+          cambios.ownerCedula === undefined
+            ? {}
+            : {
+                ownerDocumentEncrypted: cambios.ownerCedula
+                  ? encryptColumn(loadEnv().ENCRYPTION_KEY, cambios.ownerCedula.replace(/\D/g, ''))
+                  : null,
+              };
+        await tx
+          .update(vehicles)
+          .set({ ...despues, ...cedulaDelPropietario, updatedAt: new Date() })
+          .where(eq(vehicles.id, vehicleId));
         await this.audit.record(
           {
             actorId: actor.id,
@@ -809,7 +995,7 @@ export class FleetAdminService {
             action: accion,
             entity: 'vehicles',
             entityId: antes.plate,
-            before: { internalNumber: antes.internalNumber, type: antes.type, capacity: antes.capacity, active: antes.active },
+            before: antes,
             after: despues,
             ip: actor.ip,
           },
@@ -820,15 +1006,155 @@ export class FleetAdminService {
       if (isUniqueViolation(error, 'vehicles_internal_number_key')) {
         throw new AppError('VALIDATION_FAILED', `El número interno ${despues.internalNumber} ya es de otro vehículo.`);
       }
+      if (isUniqueViolation(error, 'vehicles_plate_key')) {
+        throw new AppError('VALIDATION_FAILED', `La placa ${despues.plate} ya es de otro vehículo.`);
+      }
+      throw error;
+    }
+
+    /*
+     * Desactivado con alguien en turno en él (30/11/2026): se le cierra el
+     * turno, salvo que vaya en carrera, igual que al quitarle el vehículo de
+     * los permitidos. Antes seguía «disponible» sin recibir ninguna oferta
+     * —el despacho exige vehículo activo— y sin que nadie le avisara.
+     */
+    if (antes.active && !despues.active) {
+      const [turno] = await this.db
+        .select({ driverId: driverShifts.driverId })
+        .from(driverShifts)
+        .where(and(eq(driverShifts.vehicleId, vehicleId), isNull(driverShifts.endedAt)))
+        .limit(1);
+      if (turno && !(await this.fleet.tieneCarreraActiva(turno.driverId))) {
+        await this.fleet.closeShift(turno.driverId);
+        this.realtime.turnoCerrado(
+          turno.driverId,
+          `La oficina desactivó el móvil ${despues.plate}: tu turno quedó cerrado. Abre turno en otro de tus vehículos.`,
+        );
+      }
+    }
+  }
+
+  /* --------------------------------------------------- campos adicionales */
+
+  /** Los campos adicionales que definió la oficina, activos y desactivados. */
+  async listarCamposExtra(): Promise<CampoExtra[]> {
+    return this.db
+      .select({
+        id: camposExtra.id,
+        entidad: camposExtra.entidad,
+        nombre: camposExtra.nombre,
+        tipo: camposExtra.tipo,
+        activo: camposExtra.activo,
+      })
+      .from(camposExtra)
+      .orderBy(camposExtra.entidad, camposExtra.createdAt);
+  }
+
+  async crearCampoExtra(
+    input: { entidad: CampoExtra['entidad']; nombre: string; tipo: CampoExtra['tipo'] },
+    actor: AdminActor,
+  ): Promise<CampoExtra> {
+    const delaEntidad = (await this.listarCamposExtra()).filter((c) => c.entidad === input.entidad && c.activo);
+    if (delaEntidad.length >= MAX_CAMPOS_EXTRA) {
+      throw new AppError('VALIDATION_FAILED', `Ya hay ${MAX_CAMPOS_EXTRA} campos adicionales: desactive uno antes de crear otro.`);
+    }
+    const campo: CampoExtra = { id: uuidv7(), entidad: input.entidad, nombre: input.nombre.trim(), tipo: input.tipo, activo: true };
+    try {
+      await this.db.transaction(async (tx) => {
+        await tx.insert(camposExtra).values(campo);
+        await this.audit.record(
+          {
+            actorId: actor.id,
+            actorName: actor.name,
+            role: actor.role,
+            action: 'Creó un campo adicional',
+            entity: 'campos_extra',
+            entityId: `${campo.entidad}: ${campo.nombre}`,
+            after: { tipo: campo.tipo },
+            ip: actor.ip,
+          },
+          tx as unknown as Database,
+        );
+      });
+    } catch (error) {
+      if (isUniqueViolation(error, 'campos_extra_nombre_key')) {
+        throw new AppError('VALIDATION_FAILED', `Ya existe un campo «${campo.nombre}». Si está desactivado, actívelo de nuevo.`);
+      }
+      throw error;
+    }
+    return campo;
+  }
+
+  /** Cambia el nombre de un campo o lo desactiva. El tipo no se cambia: lo escrito dejaría de servir. */
+  async cambiarCampoExtra(id: string, cambios: { nombre?: string; activo?: boolean }, actor: AdminActor): Promise<void> {
+    const [antes] = await this.db.select().from(camposExtra).where(eq(camposExtra.id, id)).limit(1);
+    if (!antes) throw new AppError('NOT_FOUND', 'Ese campo no existe');
+    const despues = { nombre: cambios.nombre?.trim() || antes.nombre, activo: cambios.activo ?? antes.activo };
+    try {
+      await this.db.transaction(async (tx) => {
+        await tx.update(camposExtra).set(despues).where(eq(camposExtra.id, id));
+        await this.audit.record(
+          {
+            actorId: actor.id,
+            actorName: actor.name,
+            role: actor.role,
+            action: despues.activo !== antes.activo ? (despues.activo ? 'Activó un campo adicional' : 'Desactivó un campo adicional') : 'Cambió el nombre de un campo adicional',
+            entity: 'campos_extra',
+            entityId: `${antes.entidad}: ${antes.nombre}`,
+            before: { nombre: antes.nombre, activo: antes.activo },
+            after: despues,
+            ip: actor.ip,
+          },
+          tx as unknown as Database,
+        );
+      });
+    } catch (error) {
+      if (isUniqueViolation(error, 'campos_extra_nombre_key')) {
+        throw new AppError('VALIDATION_FAILED', `Ya existe un campo «${despues.nombre}».`);
+      }
       throw error;
     }
   }
 
+  /**
+   * Los valores adicionales de una ficha tras aplicar los cambios: solo de
+   * campos activos de esa entidad, con el formato de su tipo. Vacío borra.
+   */
+  private async extraValidado(
+    entidad: CampoExtra['entidad'],
+    actual: Record<string, string>,
+    cambios: Record<string, string>,
+  ): Promise<Record<string, string>> {
+    const campos = new Map((await this.listarCamposExtra()).filter((c) => c.entidad === entidad && c.activo).map((c) => [c.id, c]));
+    const resultado = { ...actual };
+    for (const [id, valor] of Object.entries(cambios)) {
+      const campo = campos.get(id);
+      if (!campo) {
+        // De un campo desactivado solo se rechaza escribir algo nuevo: lo que
+        // la ficha ya traía viaja de vuelta tal cual y no es un cambio.
+        if ((actual[id] ?? '') === valor.trim()) continue;
+        throw new AppError('VALIDATION_FAILED', 'Uno de los campos adicionales ya no está en uso: recargue la página.');
+      }
+      if (!valorDeCampoExtraValido(campo.tipo, valor)) {
+        throw new AppError('VALIDATION_FAILED', `«${campo.nombre}» no tiene un valor válido.`);
+      }
+      const limpio = valor.trim();
+      if (limpio === '') delete resultado[id];
+      else resultado[id] = limpio;
+    }
+    return resultado;
+  }
+
   /* ----------------------------------------------------------- consultas */
 
-  /** Placas dadas de alta, para elegir sin escribirlas a mano. */
+  /**
+   * Los vehículos dados de alta, cada uno con quiénes lo pueden manejar.
+   *
+   * `quienes` son los nombres (26/11/2026): antes solo iba la cuenta, y para
+   * saber quién maneja un carro había que abrir conductor por conductor.
+   */
   async listVehicles() {
-    return this.db
+    const filas = await this.db
       .select({
         id: vehicles.id,
         plate: vehicles.plate,
@@ -838,6 +1164,17 @@ export class FleetAdminService {
         active: vehicles.active,
         brand: vehicles.brand,
         modelYear: vehicles.modelYear,
+        ownerName: vehicles.ownerName,
+        soatExpiresOn: vehicles.soatExpiresOn,
+        rtoExpiresOn: vehicles.rtoExpiresOn,
+        extra: vehicles.extra,
+        /** Lo primero que se le vence, contando lo que agregó la oficina. */
+        papelesVence: sql<string | null>`(
+          select least("vehicles"."soat_expires_on", "vehicles"."rto_expires_on", min(doc.vence_el))::text
+          from (select 1) uno
+          left join documents doc on doc.vehicle_id = "vehicles"."id"
+            and exists (select 1 from document_types t where t.id = doc.type_id and t.activo)
+        )`,
         /*
          * Cuántos conductores vigentes lo tienen permitido.
          *
@@ -854,6 +1191,48 @@ export class FleetAdminService {
       })
       .from(vehicles)
       .orderBy(vehicles.internalNumber, vehicles.plate);
+
+    const vinculos = await this.db
+      .select({
+        vehicleId: vehicleDrivers.vehicleId,
+        id: drivers.id,
+        code: drivers.code,
+        name: drivers.name,
+        activo: drivers.active,
+        rol: vehicleDrivers.role,
+      })
+      .from(vehicleDrivers)
+      .innerJoin(drivers, eq(drivers.id, vehicleDrivers.driverId))
+      .where(isNull(drivers.eliminadoAt))
+      .orderBy(drivers.name);
+    const porVehiculo = new Map<string, { id: string; code: string; name: string; activo: boolean; rol: string }[]>();
+    for (const { vehicleId, ...quien } of vinculos) {
+      porVehiculo.set(vehicleId, [...(porVehiculo.get(vehicleId) ?? []), quien]);
+    }
+    return filas.map((fila) => ({ ...fila, quienes: porVehiculo.get(fila.id) ?? [] }));
+  }
+
+  /**
+   * La cédula de un conductor, descifrada, o nula si no la tiene. Los
+   * cargados con el script SQL tienen la huella pero no la cédula cifrada:
+   * para esos también es nula, y hay que volver a escribirla.
+   */
+  async cedulaDe(driverId: string): Promise<string | null> {
+    const [fila] = await this.db
+      .select({ documentEncrypted: drivers.documentEncrypted })
+      .from(drivers)
+      .where(eq(drivers.id, driverId))
+      .limit(1);
+    if (!fila) throw new AppError('NOT_FOUND', 'Ese conductor no existe.');
+    if (!fila.documentEncrypted) return null;
+    try {
+      return decryptColumn(loadEnv().ENCRYPTION_KEY, fila.documentEncrypted);
+    } catch {
+      // Cifrada con otra clave (una base copiada de otra instalación): no se
+      // puede leer, pero la ficha no tiene por qué romperse.
+      this.logger.warn({ driverId }, 'No se pudo descifrar la cédula');
+      return null;
+    }
   }
 
   /** Si tiene turno abierto; la oficina lo necesita antes de desactivarlo. */

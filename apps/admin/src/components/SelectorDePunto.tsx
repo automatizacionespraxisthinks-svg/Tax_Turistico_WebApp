@@ -5,7 +5,7 @@ import { Crosshair } from 'lucide-react';
 import type { Point, Zone } from '@tax/shared';
 import { poligonoCircular } from '@tax/shared';
 import { Input, cn } from '@tax/ui';
-import { PAIPA_CENTER, TILES_URL, buildStyle, readPalette, registerPmtiles, token } from '../map/style';
+import { CENTRO_DEL_MAPA, TILES_URL, buildStyle, readPalette, registerPmtiles, token } from '../map/style';
 import 'maplibre-gl/dist/maplibre-gl.css';
 
 const VACIO: FeatureCollection = { type: 'FeatureCollection', features: [] };
@@ -80,7 +80,7 @@ export function SelectorDePunto({
     const instancia = new MapLibreMap({
       container: contenedor.current,
       style: buildStyle(TILES_URL, readPalette()),
-      center: valor ? [valor.lng, valor.lat] : PAIPA_CENTER,
+      center: valor ? [valor.lng, valor.lat] : CENTRO_DEL_MAPA,
       zoom: valor ? 14 : 11.6,
       pitch: 0,
       dragRotate: false,
@@ -155,7 +155,7 @@ export function SelectorDePunto({
         .map((z) => ({
           type: 'Feature' as const,
           geometry: { type: 'Polygon' as const, coordinates: [anillo(z.polygon)] },
-          properties: { name: z.name, color: token(z.kind === 'rural' ? '--success-fill' : '--brand') },
+          properties: { name: z.name, color: token(z.kind === 'rural' ? '--brand-strong' : '--brand') },
         })),
     });
   }, [zonas]);
@@ -179,7 +179,7 @@ export function SelectorDePunto({
               {
                 type: 'Feature',
                 geometry: poligonoCircular(valor.lat, valor.lng, radioKm),
-                properties: { color: token(tipoVistaPrevia === 'rural' ? '--success-fill' : '--brand') },
+                properties: { color: token(tipoVistaPrevia === 'rural' ? '--brand-strong' : '--brand') },
               },
             ],
           }
@@ -215,6 +215,9 @@ export function SelectorDePunto({
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
+              // Que no suba: en un formulario con «Enter crea», este Enter
+              // creaba la carrera antes de que el punto pegado se aplicara.
+              e.stopPropagation();
               usarPegado();
             }
           }}

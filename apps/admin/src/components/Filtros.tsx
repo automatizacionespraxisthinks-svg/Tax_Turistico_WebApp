@@ -9,7 +9,7 @@ import { Button, cn } from '@tax/ui';
  * Los filtros de Reportes.
  *
  * Todos son el mismo botón con forma de píldora —«Sector: todos»— que abre su
- * lista debajo. Cuando un filtro está puesto, la píldora se tiñe de azul: de
+ * lista debajo. Cuando un filtro está puesto, la píldora se tiñe de amarillo: de
  * un vistazo se sabe qué está recortando el tablero.
  */
 
@@ -168,7 +168,7 @@ function Fila({
         className={cn(
           'flex size-4 shrink-0 items-center justify-center border',
           multiple ? 'rounded-xs' : 'rounded-full',
-          marcada ? 'border-[var(--brand)] bg-brand text-on-accent' : 'border-line-strong bg-surface',
+          marcada ? 'border-[var(--brand)] bg-brand text-on-brand' : 'border-line-strong bg-surface',
         )}
       >
         {marcada ? <Check className="size-3" strokeWidth={3} /> : null}
@@ -364,7 +364,7 @@ export function RangoDeFechas({
             ))}
           </div>
           <p className={cn('text-micro', error ? 'text-[var(--t-critical-ink)]' : 'text-ink-muted')}>
-            {error ?? `${diasDelRango(borrador.desde, borrador.hasta)} días, en hora de Paipa.`}
+            {error ?? `${diasDelRango(borrador.desde, borrador.hasta)} días, en hora de Colombia.`}
           </p>
           <Button type="submit" size="sm" variant="primary" disabled={Boolean(error)} className="w-full">
             Aplicar

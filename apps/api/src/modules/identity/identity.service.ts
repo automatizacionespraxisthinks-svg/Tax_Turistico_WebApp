@@ -183,6 +183,7 @@ export class IdentityService {
     pin: string,
     deviceLabel: string,
     installId?: string,
+    appVersion?: number,
   ): Promise<{
     driver: DriverPrincipal;
     refreshToken: string;
@@ -224,8 +225,14 @@ export class IdentityService {
       await this.db
         .update(drivers)
         .set({
-          failedAttempts: sql`${drivers.failedAttempts} + 1`,
-          lockedUntil: sql`case when ${drivers.failedAttempts} + 1 >= ${TOPE_CUENTA_CONDUCTOR}
+          // Si el bloqueo anterior ya venció, se cuenta desde cero
+          // (30/11/2026): antes el contador se quedaba en el tope y un solo
+          // intento malo cada quince minutos dejaba al conductor bloqueado
+          // para siempre, aunque después escribiera bien el PIN.
+          failedAttempts: sql`case when ${drivers.lockedUntil} is not null and ${drivers.lockedUntil} <= now()
+                                   then 1 else ${drivers.failedAttempts} + 1 end`,
+          lockedUntil: sql`case when (case when ${drivers.lockedUntil} is not null and ${drivers.lockedUntil} <= now()
+                                           then 1 else ${drivers.failedAttempts} + 1 end) >= ${TOPE_CUENTA_CONDUCTOR}
                                then now() + make_interval(mins => ${MINUTOS_DE_BLOQUEO})
                                else ${drivers.lockedUntil} end`,
         })
@@ -280,6 +287,7 @@ export class IdentityService {
           .set({
             label: deviceLabel,
             refreshTokenHash: sha256Hex(refreshToken),
+            appVersion: appVersion ?? null,
             lastSeenAt: new Date(),
           })
           .where(eq(driverDevices.id, deviceId));
@@ -290,6 +298,7 @@ export class IdentityService {
           installId: installId ?? null,
           label: deviceLabel,
           refreshTokenHash: sha256Hex(refreshToken),
+          appVersion: appVersion ?? null,
           lastSeenAt: new Date(),
         });
       }
@@ -385,7 +394,32 @@ export class IdentityService {
       .limit(1);
 
     if (!row || !row.active) return null;
+    return this.conductorSiPuedeEntrar(row);
+  }
 
+  /**
+   * Hasta cuándo está suspendido el dueño de este token, si lo está
+   * (27/11/2026). El guardia lo usa para decirle «está suspendido hasta las
+   * 3:45» en vez de «sesión inválida»: con una sanción de media hora, el
+   * conductor tiene que saber que es cosa de esperar y no de llamar.
+   */
+  async suspensionDelToken(token: string): Promise<Date | null> {
+    const [row] = await this.db
+      .select({ hasta: drivers.suspendidoHasta, active: drivers.active })
+      .from(driverDevices)
+      .innerJoin(drivers, eq(drivers.id, driverDevices.driverId))
+      .where(and(eq(driverDevices.refreshTokenHash, sha256Hex(token)), isNull(driverDevices.revokedAt)))
+      .limit(1);
+    return row?.active && row.hasta && sigueSuspendido(row.hasta) ? row.hasta : null;
+  }
+
+  private async conductorSiPuedeEntrar(row: {
+    driverId: string;
+    code: string;
+    name: string;
+    deviceId: string;
+    suspendidoHasta: Date | null;
+  }): Promise<DriverPrincipal | null> {
     /*
      * Un suspendido queda fuera de la PWA, salvo que tenga una carrera
      * andando: se la deja terminar, porque cortarle el acceso dejaría al
@@ -436,8 +470,13 @@ export class IdentityService {
     const [fila] = await this.db
       .update(users)
       .set({
-        failedAttempts: sql`${users.failedAttempts} + 1`,
-        lockedUntil: sql`case when ${users.failedAttempts} + 1 >= ${INTENTOS_DE_USUARIO}
+        // Igual que con los conductores: vencido el bloqueo, se cuenta desde
+        // cero (30/11/2026). Antes bastaba un intento malo cada quince
+        // minutos para dejar fuera, por ejemplo, al administrador.
+        failedAttempts: sql`case when ${users.lockedUntil} is not null and ${users.lockedUntil} <= now()
+                                 then 1 else ${users.failedAttempts} + 1 end`,
+        lockedUntil: sql`case when (case when ${users.lockedUntil} is not null and ${users.lockedUntil} <= now()
+                                         then 1 else ${users.failedAttempts} + 1 end) >= ${INTENTOS_DE_USUARIO}
                              then now() + make_interval(mins => ${MINUTOS_DE_BLOQUEO})
                              else ${users.lockedUntil} end`,
       })
@@ -507,7 +546,10 @@ export class IdentityService {
     const user = fila.user;
 
     if (user.lockedUntil && user.lockedUntil > new Date()) {
-      throw new AppError('UNAUTHORIZED', 'Cuenta bloqueada por intentos fallidos');
+      // «Bloqueada» solo a quien sabe la contraseña (30/11/2026): decírselo a
+      // cualquiera confirmaba qué usuarios existen.
+      if (!(await verifySecret(user.passwordHash, password))) throw invalid;
+      throw new AppError('UNAUTHORIZED', 'Cuenta bloqueada por intentos fallidos: espera quince minutos');
     }
 
     if (!(await verifySecret(user.passwordHash, password))) {
@@ -553,24 +595,37 @@ export class IdentityService {
     const expiresAt = new Date(Date.now() + env.SESSION_TTL_HOURS * 3600_000);
 
     await this.db.transaction(async (tx) => {
-      await tx
+      /*
+       * Quemar el código va en la misma transacción que abrir la sesión y
+       * con una condición (25/11/2026). Antes se escribía sin mirar: dos
+       * accesos a la vez con el mismo código pasaban los dos la comprobación
+       * de arriba y los dos entraban. Ahora solo uno encuentra el contador
+       * todavía por debajo (o el código de respaldo todavía sin usar); el
+       * otro no cambia ninguna fila y se rechaza.
+       */
+      const actualizado = await tx
         .update(users)
         .set({
           failedAttempts: 0,
           lockedUntil: null,
           lastLoginAt: new Date(),
-          // Quemar el intervalo va en la misma transacción que abrir la
-          // sesión: si se hiciera después, dos accesos a la vez con el mismo
-          // código entrarían los dos.
           ...(usedCounter != null ? { totpLastCounter: usedCounter } : {}),
         })
-        .where(eq(users.id, user.id));
+        .where(
+          usedCounter != null
+            ? and(eq(users.id, user.id), or(isNull(users.totpLastCounter), lt(users.totpLastCounter, usedCounter)))
+            : eq(users.id, user.id),
+        )
+        .returning({ id: users.id });
+      if (actualizado.length === 0) throw new AppError('TOTP_INVALID', 'Código incorrecto o ya usado');
 
       if (usedRecoveryCodeId) {
-        await tx
+        const gastado = await tx
           .update(userRecoveryCodes)
           .set({ usedAt: new Date() })
-          .where(eq(userRecoveryCodes.id, usedRecoveryCodeId));
+          .where(and(eq(userRecoveryCodes.id, usedRecoveryCodeId), isNull(userRecoveryCodes.usedAt)))
+          .returning({ id: userRecoveryCodes.id });
+        if (gastado.length === 0) throw new AppError('TOTP_INVALID', 'Código incorrecto o ya usado');
       }
 
       await tx.insert(sessions).values({

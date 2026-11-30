@@ -11,9 +11,14 @@ import { startLive } from './live/store';
 import { usePuede, useSesion } from './api/queries';
 import { Operacion } from './pages/Operacion';
 import { Carreras } from './pages/Carreras';
+import { NuevaCarrera } from './pages/NuevaCarrera';
 import { Flota } from './pages/Flota';
+import { FichaConductor } from './pages/FichaConductor';
+import { FichaVehiculo } from './pages/FichaVehiculo';
 import { Zonas } from './pages/Zonas';
+import { Documentos } from './pages/Documentos';
 import { Reportes } from './pages/Reportes';
+import { Operadoras } from './pages/Operadoras';
 import { Sistema } from './pages/Sistema';
 
 const queryClient = new QueryClient({
@@ -60,13 +65,34 @@ function AnimatedRoutes() {
           <Route path="/" element={<Operacion />} />
           <Route path="/carreras" element={<Carreras />} />
           <Route path="/carreras/:rideId" element={<Carreras />} />
+          <Route
+            path="/nueva"
+            element={
+              <ConPermiso permiso="carreras.crear">
+                <NuevaCarrera />
+              </ConPermiso>
+            }
+          />
           <Route path="/flota" element={<Flota />} />
+          <Route path="/flota/conductor/:driverId" element={<FichaConductor />} />
+          <Route path="/flota/vehiculo/:vehicleId" element={<FichaVehiculo />} />
           <Route path="/zonas" element={<Zonas />} />
+          <Route path="/documentos" element={<Documentos />} />
+          {/* «Avisos» pasó a ser «Documentos» (29/11/2026): los enlaces guardados siguen llegando. */}
+          <Route path="/avisos" element={<Navigate to="/documentos" replace />} />
           <Route
             path="/reportes"
             element={
               <ConPermiso permiso="reportes.ver">
                 <Reportes />
+              </ConPermiso>
+            }
+          />
+          <Route
+            path="/operadoras"
+            element={
+              <ConPermiso permiso="operadoras.ver">
+                <Operadoras />
               </ConPermiso>
             }
           />

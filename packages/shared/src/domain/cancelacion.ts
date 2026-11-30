@@ -38,7 +38,6 @@ export const cancelacionConductorSchema = z
     message: 'Cuenta en pocas palabras por qué cancelas',
     path: ['detalle'],
   });
-export type CancelacionConductor = z.infer<typeof cancelacionConductorSchema>;
 
 /** «Falla mecánica o pinchazo», o lo que escribió el conductor con «Otro». */
 export function textoDelMotivo(motivo: string | null | undefined, detalle?: string | null): string {
@@ -67,3 +66,40 @@ export function cancelacionRelanza(motivo: MotivoCancelacionConductor | string |
 
 /** Los estados desde los que el conductor todavía puede cancelar. */
 export const CANCELABLE_POR_EL_CONDUCTOR = ['ASSIGNED', 'DRIVER_ARRIVED'] as const;
+
+/* ------------------------------------------------ sanción por cancelar --- */
+
+/**
+ * La sanción por soltar una carrera ya aceptada (27/11/2026): 30 minutos sin
+ * poder trabajar. El cliente se quedó esperando un taxi que le habían
+ * prometido, y hasta ahora cancelar no le costaba nada al conductor.
+ *
+ * La regla en Tax Turístico (30/11/2026): solo se sanciona cuando no hay una
+ * justificación adecuada.
+ *  - «Otro motivo» es cancelar sin una causa de la lista: se sanciona.
+ *  - Falla mecánica, accidente o emergencia son fuerza mayor: no se
+ *    sancionan, aunque se repitan en el día. SogaTaxi sanciona desde la
+ *    segunda del día; aquí la empresa prefirió no hacerlo. La oficina ve
+ *    cada cancelación con su motivo y puede sancionar a mano si ve abuso.
+ *  - «El cliente no aparece» no se sanciona, pero solo se puede marcar con el
+ *    taxi ya en el punto (`puedeMarcarClienteNoAparece`).
+ *
+ * La carrera se relanza igual en todos los casos; la oficina puede levantar
+ * la sanción desde la ficha del conductor.
+ */
+export const MINUTOS_DE_SANCION_POR_CANCELAR = 30;
+
+export function sancionPorCancelar(
+  motivo: MotivoCancelacionConductor | string,
+  /**
+   * Las que ya llevaba hoy por fuerza mayor, sin contar esta. Ya no cambia
+   * la decisión; se mantiene para que el despacho no tenga que cambiar.
+   */
+  _justificadasHoy = 0,
+): { minutos: number; razon: string } | null {
+  if (motivo !== 'otro') return null;
+  return { minutos: MINUTOS_DE_SANCION_POR_CANCELAR, razon: 'canceló una carrera aceptada sin un motivo justificado' };
+}
+
+/** «El cliente no aparece» solo vale con el taxi ya en el punto. */
+export const puedeMarcarClienteNoAparece = (estadoDeLaCarrera: string) => estadoDeLaCarrera === 'DRIVER_ARRIVED';

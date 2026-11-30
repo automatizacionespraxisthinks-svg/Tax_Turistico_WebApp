@@ -58,7 +58,7 @@ worker.addEventListener('activate', ((event: ExtendableEvent) => {
 }) as never);
 
 interface Aviso {
-  tipo: 'oferta' | 'oferta_retirada';
+  tipo: 'oferta' | 'oferta_retirada' | 'aviso';
   rideId: string;
   titulo?: string;
   cuerpo?: string;
@@ -118,6 +118,25 @@ worker.addEventListener('push', ((event: PushEvent) => {
     return;
   }
 
+  if (aviso.tipo === 'aviso') {
+    // No es una carrera (30/11/2026): el turno está por cerrarse o se cerró
+    // por no enviar ubicación. Suena y vibra corto, y no se queda fijo.
+    event.waitUntil(
+      worker.registration.showNotification(aviso.titulo ?? 'Tax Turístico', {
+        body: aviso.cuerpo ?? '',
+        tag: aviso.rideId,
+        renotify: true,
+        requireInteraction: false,
+        silent: false,
+        vibrate: [300, 150, 300],
+        data: {},
+        icon: '/icon-192.png',
+        badge: '/badge-96.png',
+      } as NotificationOptions),
+    );
+    return;
+  }
+
   event.waitUntil(
     Promise.all([
       worker.registration.showNotification(aviso.titulo ?? 'Nueva carrera', {
@@ -130,8 +149,9 @@ worker.addEventListener('push', ((event: PushEvent) => {
         // en pantalla hasta que el conductor lo atienda.
         requireInteraction: true,
         silent: false,
-        // Urgente: vibración larga e insistente, para que se note en el bolsillo.
-        vibrate: aviso.urgente ? [600, 200, 600, 200, 600, 200, 1200] : [300, 150, 300],
+        // Urgente: vibración más marcada, para que se note en el bolsillo, pero
+        // de unos tres segundos como mucho, igual que el sonido (28/11/2026).
+        vibrate: aviso.urgente ? [500, 150, 500, 150, 500, 150, 900] : [300, 150, 300, 150, 500],
         data: { rideId: aviso.rideId },
         icon: '/icon-192.png',
         // Android solo mira la forma del icono pequeño de la barra de avisos.

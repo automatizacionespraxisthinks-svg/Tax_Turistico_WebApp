@@ -56,10 +56,10 @@ interface Uso {
 
 const MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
 
-/** «2026-11-20» → «20 nov». Sin pasar por Date: el día ya viene en hora de Paipa. */
+/** «2026-11-20» → «20 nov». Sin pasar por Date: el día ya viene en hora de Colombia. */
 const diaCorto = (dia: string) => `${Number(dia.slice(8, 10))} ${MESES[Number(dia.slice(5, 7)) - 1]!.slice(0, 3)}`;
 
-const ESTADO: Record<Estado['estado'], { etiqueta: string; tono: 'positive' | 'neutral' | 'warning' | 'critical'; texto: string }> = {
+export const ESTADO_DE_GOOGLE: Record<Estado['estado'], { etiqueta: string; tono: 'positive' | 'neutral' | 'warning' | 'critical'; texto: string }> = {
   ok: {
     etiqueta: 'Google',
     tono: 'positive',
@@ -114,7 +114,7 @@ export function IndicadorDeDirecciones() {
   const geo = useGeocodificador();
   const [abierto, setAbierto] = useState(false);
   if (!geo.data) return null;
-  const e = ESTADO[geo.data.estado];
+  const e = ESTADO_DE_GOOGLE[geo.data.estado];
 
   return (
     <>
@@ -122,14 +122,14 @@ export function IndicadorDeDirecciones() {
         type="button"
         onClick={() => setAbierto(true)}
         title="Ubicación de direcciones escritas"
-        className="rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--on-accent)]"
+        className="rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--on-brand)]"
       >
         <StatusPill tone={e.tono} live={geo.data.estado === 'ok'} inverse>
           Direcciones · {e.etiqueta}
         </StatusPill>
       </button>
       <Sheet open={abierto} onClose={() => setAbierto(false)} title="Ubicación de direcciones" subtitle="Google Geocoding">
-        <Detalle estado={geo.data} />
+        <DetalleDeGoogle estado={geo.data} />
       </Sheet>
     </>
   );
@@ -157,21 +157,21 @@ export function GeocodificadorCaido() {
           </button>
         }
       >
-        <span className="font-medium">{ESTADO[estado].etiqueta}.</span> Las direcciones escritas quedan
+        <span className="font-medium">{ESTADO_DE_GOOGLE[estado].etiqueta}.</span> Las direcciones escritas quedan
         «sin ubicar» hasta que vuelva a funcionar.
       </Banner>
       <Sheet open={abierto} onClose={() => setAbierto(false)} title="Ubicación de direcciones" subtitle="Google Geocoding">
-        <Detalle estado={geo.data!} />
+        <DetalleDeGoogle estado={geo.data!} />
       </Sheet>
     </div>
   );
 }
 
-function Detalle({ estado }: { estado: Estado }) {
+export function DetalleDeGoogle({ estado }: { estado: Estado }) {
   const qc = useQueryClient();
   const toast = useToast();
   const puedeProbar = usePuede()('sistema.tecnico');
-  const e = ESTADO[estado.estado];
+  const e = ESTADO_DE_GOOGLE[estado.estado];
   const prueba = estado.ultimaPrueba;
   const hoy = estado.hoy;
   const mes = estado.mes;

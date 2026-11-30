@@ -1,9 +1,20 @@
 import { Inject, Injectable, Logger, type OnModuleInit } from '@nestjs/common';
 import type Redis from 'ioredis';
-import { ZONA_HORARIA_PAIPA, type Point } from '@tax/shared';
+import {
+  ZONA_HORARIA_LOCAL,
+  haversineKm,
+  leerDireccion,
+  leerVia,
+  mismaVia,
+  normalizarDireccion,
+  type DireccionLeida,
+  type Point,
+  type ViaLeida,
+} from '@tax/shared';
 import { REDIS, redisKeys } from '../../redis/redis.module';
 import { loadEnv } from '../../config/env';
 import { ZonesService } from './zones.service';
+import { dentroDelMunicipio } from '../../db/limite-municipal';
 
 export interface DireccionResuelta {
   point: Point;
@@ -110,8 +121,8 @@ const CAMPOS_DE_USO: CampoDeUso[] = [
  */
 const DIRECCION_DE_PRUEBA = 'Carrera 22 # 25-14';
 
-const diaEnPaipa = (fecha = new Date()) =>
-  new Intl.DateTimeFormat('en-CA', { timeZone: ZONA_HORARIA_PAIPA }).format(fecha);
+const diaLocal = (fecha = new Date()) =>
+  new Intl.DateTimeFormat('en-CA', { timeZone: ZONA_HORARIA_LOCAL }).format(fecha);
 
 type Respuesta = { resuelta: DireccionResuelta | null; motivo: MotivoGeocodificacion; detalle?: string };
 
@@ -148,6 +159,19 @@ export class GeocodingService implements OnModuleInit {
   private readonly env = loadEnv();
   /** Un mes: una dirección no se mueve, y así no se paga dos veces. */
   private static readonly CACHE_SEGUNDOS = 60 * 60 * 24 * 30;
+
+  /**
+   * Un punto sin municipio según Google (30/11/2026) se recuerda un día: antes
+   * no se guardaba, y el mismo punto rural fuera del límite se le pagaba a
+   * Google cada vez. Un día y no un mes, por si Google lo corrige.
+   */
+  private async recordarSinMunicipio(clave: string): Promise<void> {
+    try {
+      await this.redis.set(clave, '', 'EX', 60 * 60 * 24);
+    } catch {
+      // Sin Redis se vuelve a preguntar; no es grave.
+    }
+  }
   /** Más de esto y se prefiere pedir la ubicación a hacer esperar al cliente. */
   private static readonly TIEMPO_LIMITE_MS = 4000;
 
@@ -195,8 +219,8 @@ export class GeocodingService implements OnModuleInit {
    */
   async estado(): Promise<EstadoGeocodificador> {
     const base = { ...this.actual, ultimaPrueba: this.ultimaPrueba };
-    const hoy = diaEnPaipa();
-    const dias = Array.from({ length: 31 }, (_, i) => diaEnPaipa(new Date(Date.now() - i * 86_400_000)));
+    const hoy = diaLocal();
+    const dias = Array.from({ length: 31 }, (_, i) => diaLocal(new Date(Date.now() - i * 86_400_000)));
 
     let usos: UsoDelDia[];
     try {
@@ -329,14 +353,20 @@ export class GeocodingService implements OnModuleInit {
    * ¿Se despacha a este punto? Lo que decide es el municipio, no las zonas.
    *
    * Las zonas son para las estadísticas y para afinar el despacho, no una
-   * frontera: Paipa es casi todo rural, y cubrir cada vereda con un polígono
+   * frontera: el municipio es casi todo rural, y cubrir cada vereda con un polígono
    * no se termina nunca. Una carrera no puede perderse porque a alguien se le
    * olvidó dibujar un rincón del municipio; si el punto queda lejos, ya es
    * cosa del conductor aceptarla o no.
    *
    * En orden, del más barato al más caro:
    *
-   *  1. Dentro de una zona: es Paipa, sin preguntarle a nadie.
+   *  1. Dentro del límite del municipio (`limite-municipal.ts`): es Paipa,
+   *     sin preguntarle a nadie ni pagarle a Google. Si además cae en una
+   *     zona, se dice la zona.
+   *  1b. En una zona pero fuera del límite (30/11/2026): ya no se da por
+   *     buena sola. Las zonas de las veredas eran círculos y se salían del
+   *     municipio —una caía entera en Sotaquirá, otra en Duitama—, así que
+   *     ahí decide Google, como en cualquier punto fuera del límite.
    *  2. Google, con geocodificación inversa: el municipio del punto. Si dice
    *     Paipa, entra; si dice otro (Duitama, Tunja), no.
    *  3. Si Google no puede contestar (sin clave, caído, sin resultado), el
@@ -344,8 +374,9 @@ export class GeocodingService implements OnModuleInit {
    *     una caída de Google, y un punto en otro departamento sigue fuera.
    */
   async cobertura(point: Point): Promise<Cobertura> {
+    const enElMunicipio = dentroDelMunicipio(point);
     const zona = this.zones.classify(point);
-    if (zona) return { dentro: true, como: 'zona', municipio: MUNICIPIO };
+    if (enElMunicipio) return { dentro: true, como: zona ? 'zona' : 'limite', municipio: MUNICIPIO };
 
     const { municipio, motivo } = await this.municipioDe(point);
     if (municipio) {
@@ -363,6 +394,69 @@ export class GeocodingService implements OnModuleInit {
     return { dentro, como: 'caja', municipio: null };
   }
 
+  /**
+   * La dirección de un punto, para «Nueva carrera» (30/11/2026): la operadora
+   * marca el punto en el mapa con el campo vacío y la dirección se llena con
+   * lo que dice Google, «Cra. 11 #14-20». Es aproximada —la puerta que Google
+   * calcula para ese punto— y por eso el panel la muestra como «Cerca de…» y
+   * deja corregirla. `null` si Google no tiene una calle para ese punto (una
+   * vereda) o no contesta: la operadora escribe la referencia.
+   */
+  async direccionDe(point: Point): Promise<{ direccion: string | null; municipio: string | null }> {
+    if (!this.env.GOOGLE_GEOCODING_API_KEY) return { direccion: null, municipio: null };
+
+    // Cuatro decimales son unos once metros: el mismo frente de casa.
+    const clave = redisKeys.geocode(`direccion:${point.lat.toFixed(4)},${point.lng.toFixed(4)}`);
+    try {
+      const guardado = await this.redis.get(clave);
+      if (guardado !== null) {
+        void this.anotar({ desdeCache: 1 });
+        return JSON.parse(guardado) as { direccion: string | null; municipio: string | null };
+      }
+    } catch {
+      // Sin caché se le pregunta a Google.
+    }
+
+    const url = new URL('https://maps.googleapis.com/maps/api/geocode/json');
+    url.searchParams.set('latlng', `${point.lat},${point.lng}`);
+    url.searchParams.set('language', 'es');
+    url.searchParams.set('key', this.env.GOOGLE_GEOCODING_API_KEY);
+    void this.anotar({ consultasAGoogle: 1, direcciones: 1 });
+
+    const control = new AbortController();
+    const temporizador = setTimeout(() => control.abort(), GeocodingService.TIEMPO_LIMITE_MS);
+    let cuerpo: GoogleRespuesta;
+    try {
+      const respuesta = await fetch(url, { signal: control.signal });
+      if (!respuesta.ok) {
+        this.sinServicio('sin_respuesta', `Google respondió HTTP ${respuesta.status}`);
+        return { direccion: null, municipio: null };
+      }
+      cuerpo = (await respuesta.json()) as GoogleRespuesta;
+    } catch (error) {
+      this.logger.warn({ error }, 'No se pudo consultar la dirección del punto');
+      this.sinServicio('sin_respuesta', String(error));
+      return { direccion: null, municipio: null };
+    } finally {
+      clearTimeout(temporizador);
+    }
+    if (cuerpo.status !== 'OK' && cuerpo.status !== 'ZERO_RESULTS') {
+      this.logger.error({ status: cuerpo.status, error: cuerpo.error_message }, 'Google rechazó la consulta de la dirección del punto');
+      this.sinServicio('rechazada', `${cuerpo.status}${cuerpo.error_message ? `: ${cuerpo.error_message}` : ''}`);
+      return { direccion: null, municipio: null };
+    }
+    this.respondio();
+
+    const resultados = cuerpo.results ?? [];
+    const hallado = { direccion: direccionDeResultados(resultados, point), municipio: municipioDeResultados(resultados) };
+    try {
+      await this.redis.set(clave, JSON.stringify(hallado), 'EX', GeocodingService.CACHE_SEGUNDOS);
+    } catch {
+      // No guardarlo solo cuesta una consulta más.
+    }
+    return hallado;
+  }
+
   /** El municipio de un punto según Google, o `null` si no lo pudo decir. */
   async municipioDe(point: Point): Promise<{ municipio: string | null; motivo: MotivoGeocodificacion }> {
     if (!this.env.GOOGLE_GEOCODING_API_KEY) return { municipio: null, motivo: 'sin_clave' };
@@ -374,6 +468,8 @@ export class GeocodingService implements OnModuleInit {
       const guardado = await this.redis.get(clave);
       if (guardado !== null) {
         void this.anotar({ desdeCache: 1 });
+        // Vacío: Google ya dijo que ese punto no tiene municipio (ver abajo).
+        if (guardado === '') return { municipio: null, motivo: 'sin_resultado' };
         return { municipio: guardado, motivo: 'cache' };
       }
     } catch {
@@ -407,6 +503,7 @@ export class GeocodingService implements OnModuleInit {
 
     if (cuerpo.status === 'ZERO_RESULTS') {
       this.respondio();
+      await this.recordarSinMunicipio(clave);
       return { municipio: null, motivo: 'sin_resultado' };
     }
     if (cuerpo.status !== 'OK') {
@@ -417,7 +514,10 @@ export class GeocodingService implements OnModuleInit {
     this.respondio();
 
     const municipio = municipioDeResultados(cuerpo.results ?? []);
-    if (!municipio) return { municipio: null, motivo: 'sin_resultado' };
+    if (!municipio) {
+      await this.recordarSinMunicipio(clave);
+      return { municipio: null, motivo: 'sin_resultado' };
+    }
 
     try {
       await this.redis.set(clave, municipio, 'EX', GeocodingService.CACHE_SEGUNDOS);
@@ -430,7 +530,14 @@ export class GeocodingService implements OnModuleInit {
   /* ----------------------------------------------------------- interno */
 
   private async resolverSinContar(direccion: string): Promise<Respuesta> {
-    const consulta = direccion.trim().toLowerCase().replace(/\s+/g, ' ');
+    /*
+     * A Google solo va la dirección, en palabras completas (30/11/2026):
+     * «Kra 11 N° 14-20, barrio Centro, apto 302» → «carrera 11 # 14-20».
+     * Con «kra» no la encontraba, y con el barrio detrás contestaba
+     * «coincidencia parcial». Si no trae nomenclatura completa (un sitio
+     * con nombre, una vereda), va el texto con las abreviaturas resueltas.
+     */
+    const consulta = leerDireccion(direccion)?.nucleo ?? normalizarDireccion(direccion);
     if (consulta.length < 4) return { resuelta: null, motivo: 'corta' };
     if (!this.env.GOOGLE_GEOCODING_API_KEY) return { resuelta: null, motivo: 'sin_clave' };
 
@@ -456,7 +563,7 @@ export class GeocodingService implements OnModuleInit {
     const caja = this.zones.boundingBox();
 
     const url = new URL('https://maps.googleapis.com/maps/api/geocode/json');
-    url.searchParams.set('address', `${consulta}, Paipa, Boyacá, Colombia`);
+    url.searchParams.set('address', `${consulta}, ${MUNICIPIO}, Boyacá, Colombia`);
     url.searchParams.set('components', 'country:CO');
     url.searchParams.set('language', 'es');
     url.searchParams.set('region', 'co');
@@ -537,7 +644,7 @@ export class GeocodingService implements OnModuleInit {
     return { resuelta: null, motivo, detalle };
   }
 
-  private static ceros(dia = diaEnPaipa()): UsoDelDia {
+  private static ceros(dia = diaLocal()): UsoDelDia {
     const uso = { dia } as UsoDelDia;
     for (const campo of CAMPOS_DE_USO) uso[campo] = 0;
     return uso;
@@ -550,7 +657,7 @@ export class GeocodingService implements OnModuleInit {
   }
 
   private contadores(): UsoDelDia {
-    if (this.hoy.dia !== diaEnPaipa()) this.hoy = GeocodingService.ceros();
+    if (this.hoy.dia !== diaLocal()) this.hoy = GeocodingService.ceros();
     return { ...this.hoy };
   }
 
@@ -622,11 +729,19 @@ export class GeocodingService implements OnModuleInit {
       return null;
     }
 
-    const pedida = viaDe(consulta);
+    const pedida = leerDireccion(consulta);
+    const viaPedida = pedida?.via ?? leerVia(consulta);
     const ruta = candidato.address_components?.find((c) => c.types?.includes('route'));
-    const hallada = ruta ? (viaDe(ruta.long_name ?? '') ?? viaDe(ruta.short_name ?? '')) : null;
-    if (pedida && hallada && !mismaVia(pedida, hallada)) {
+    const hallada = ruta ? (leerVia(ruta.long_name ?? '') ?? leerVia(ruta.short_name ?? '')) : null;
+    // En una esquina, la vía que diga Google tiene que ser una de las dos.
+    const pedidas = pedida?.esquina ? [pedida.via, pedida.esquina] : viaPedida ? [viaPedida] : [];
+    if (hallada && pedidas.length && !pedidas.some((v) => mismaVia(v, hallada))) {
       this.logger.warn({ consulta, ruta: ruta?.long_name }, 'El geocodificador devolvió otra vía');
+      return null;
+    }
+    const otraPuerta = pedida ? diferenciaConLaPedida(pedida, leerDireccion(candidato.formatted_address ?? '')) : null;
+    if (otraPuerta) {
+      this.logger.warn({ consulta, hallada: candidato.formatted_address, otraPuerta }, 'El geocodificador devolvió otra dirección');
       return null;
     }
 
@@ -694,37 +809,70 @@ const TIPOS_PRECISOS = new Set([
   'point_of_interest',
 ]);
 
-interface Via {
-  tipo: 'calle' | 'carrera' | 'diagonal' | 'transversal' | 'avenida';
-  numero: string;
-  letra?: string;
-}
-
-const TIPOS_DE_VIA: Record<string, Via['tipo']> = {
-  calle: 'calle', cll: 'calle', cl: 'calle', clle: 'calle',
-  carrera: 'carrera', carera: 'carrera', cra: 'carrera', kra: 'carrera', kr: 'carrera', cr: 'carrera', crr: 'carrera',
-  diagonal: 'diagonal', dg: 'diagonal', diag: 'diagonal',
-  transversal: 'transversal', tv: 'transversal', tr: 'transversal', trans: 'transversal',
-  avenida: 'avenida', av: 'avenida', avda: 'avenida',
-};
-
-/** «Cra. 12A # 31B-14» → carrera 12 A. La primera vía que nombra el texto. */
-export function viaDe(texto: string): Via | null {
-  const normal = texto
-    .normalize('NFD')
-    .replace(/[̀-ͯ]/g, '')
-    .toLowerCase();
-  const hallada = /\b(calle|clle|cll|cl|carrera|carera|crr|cra|kra|kr|cr|diagonal|diag|dg|transversal|trans|tv|tr|avenida|avda|av)\b\.?\s*(\d+)\s*([a-z])?\b/.exec(
-    normal,
-  );
+/**
+ * Por qué lo que devolvió Google no es lo que pidió el cliente, o null si sí
+ * lo es (30/11/2026). En producción Google contestó la Cra. 11A #18-14 a la
+ * «carrera 11a # 14-20» y la Cra. 11 #8-14 a la «carrera 11 # 14a-20», sin
+ * marcarlas como parciales: la vía coincidía y el taxi iba a otra cuadra.
+ * Ahora tienen que coincidir también la vía que cruza (con su letra) y, en
+ * una esquina, las dos vías. El número de la puerta no se exige: dentro de
+ * la misma cuadra Google a veces se queda con la casa de al lado.
+ */
+export function diferenciaConLaPedida(pedida: DireccionLeida, hallada: DireccionLeida | null): string | null {
   if (!hallada) return null;
-  return { tipo: TIPOS_DE_VIA[hallada[1]!]!, numero: hallada[2]!, ...(hallada[3] ? { letra: hallada[3] } : {}) };
+  const mismoCruce = (cruce: { numero: number; letra?: string }, via: ViaLeida) =>
+    cruce.numero === via.numero && (cruce.letra ?? '') === (via.letra ?? '');
+
+  if (pedida.esquina) {
+    const dos = [pedida.via, pedida.esquina];
+    if (hallada.esquina) {
+      const halladas = [hallada.via, hallada.esquina];
+      return dos.every((v) => halladas.some((h) => mismaVia(v, h))) ? null : 'otra esquina';
+    }
+    // Google contestó con una puerta: tiene que estar sobre una de las dos
+    // vías, y su cruce tiene que ser la otra.
+    const sobre = dos.findIndex((v) => mismaVia(v, hallada.via));
+    if (sobre < 0) return 'otra esquina';
+    if (hallada.cruce && !mismoCruce(hallada.cruce, dos[1 - sobre]!)) return 'otra esquina';
+    return null;
+  }
+
+  if (hallada.esquina) {
+    // Pidió una puerta y Google dio la esquina: vale si es la de esa cuadra.
+    const halladas = [hallada.via, hallada.esquina];
+    if (!halladas.some((h) => mismaVia(pedida.via, h))) return 'otra vía';
+    const otra = halladas.find((h) => !mismaVia(pedida.via, h));
+    return pedida.cruce && otra && !mismoCruce(pedida.cruce, otra) ? 'otra vía que cruza' : null;
+  }
+
+  if (!mismaVia(pedida.via, hallada.via)) return 'otra vía';
+  if (pedida.cruce && hallada.cruce) {
+    if (pedida.cruce.numero !== hallada.cruce.numero) return 'otra vía que cruza';
+    if ((pedida.cruce.letra ?? '') !== (hallada.cruce.letra ?? '')) return 'otra letra en la vía que cruza';
+  }
+  return null;
 }
 
-/** Misma vía: mismo tipo y número, y la misma letra si el cliente la dio. */
-function mismaVia(pedida: Via, hallada: Via): boolean {
-  if (pedida.tipo !== hallada.tipo || Number(pedida.numero) !== Number(hallada.numero)) return false;
-  return !pedida.letra || pedida.letra === hallada.letra;
+/**
+ * La dirección corta del mejor resultado de una geocodificación inversa:
+ * «Cra. 11 #14-20», sin «Paipa, Boyacá, Colombia». Primero una puerta
+ * (`street_address`, `premise`), después un cruce y por último la vía sola.
+ * Los códigos plus («PX8C+2V») y las zonas no son una dirección. Y tiene que
+ * quedar a menos de 150 m del punto: en una vereda Google contesta con la
+ * casa numerada más cercana, que puede estar a un kilómetro.
+ */
+export function direccionDeResultados(resultados: GoogleResultado[], punto?: Point): string | null {
+  for (const tipos of [['street_address', 'premise', 'subpremise'], ['intersection'], ['route']]) {
+    for (const r of resultados) {
+      if (!r.types?.some((t) => tipos.includes(t)) || r.types.includes('plus_code')) continue;
+      const donde = r.geometry?.location;
+      if (punto && donde && haversineKm(punto, donde) > 0.15) continue;
+      const corta = (r.formatted_address ?? '').split(',')[0]?.trim() ?? '';
+      // Tiene que nombrar una vía con número: «Cra. 11 #14-20», «Cl. 12».
+      if (corta.length >= 4 && leerVia(corta)) return corta;
+    }
+  }
+  return null;
 }
 
 /** El municipio donde se presta el servicio. */
@@ -732,8 +880,8 @@ export const MUNICIPIO = 'Paipa';
 
 export interface Cobertura {
   dentro: boolean;
-  /** Qué lo decidió: una zona, Google, o el rectángulo si Google no pudo. */
-  como: 'zona' | 'google' | 'caja';
+  /** Qué lo decidió: una zona, el límite del municipio, Google, o el rectángulo si Google no pudo. */
+  como: 'zona' | 'limite' | 'google' | 'caja';
   municipio: string | null;
 }
 

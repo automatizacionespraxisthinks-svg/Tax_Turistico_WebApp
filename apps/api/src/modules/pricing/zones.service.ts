@@ -1,10 +1,19 @@
 import { Inject, Injectable, Logger, type OnModuleInit } from '@nestjs/common';
 import { asc, eq } from 'drizzle-orm';
 import booleanPointInPolygon from '@turf/boolean-point-in-polygon';
-import type { Point, WaveConfig } from '@tax/shared';
+import {
+  AJUSTES_DESPACHO_DE_FABRICA,
+  type AjustesDespacho,
+  ZONA_CERCANA_MAX_KM,
+  centroYRadioDe,
+  haversineKm,
+  type Point,
+  type WaveConfig,
+} from '@tax/shared';
 import { DB, type Database } from '../../db/db.module';
-import { zones } from '../../db/schema';
+import { dispatchSettings, zones } from '../../db/schema';
 import type { GeoJsonPolygon } from '../../db/schema/geo';
+import { CAJA_DEL_MUNICIPIO, CENTRO_URBANO } from '../../db/limite-municipal';
 
 export interface LoadedZone {
   id: string;
@@ -15,6 +24,9 @@ export interface LoadedZone {
   polygon: GeoJsonPolygon;
   /** El punto de partida de las carreras que no se pudieron ubicar. */
   esReferencia: boolean;
+  /** Centro y radio del círculo, leídos del polígono al cargar. */
+  center: Point;
+  radiusKm: number;
 }
 
 /**
@@ -29,6 +41,7 @@ export interface LoadedZone {
 export class ZonesService implements OnModuleInit {
   private readonly logger = new Logger(ZonesService.name);
   private cache: LoadedZone[] = [];
+  private ajustes: AjustesDespacho = AJUSTES_DESPACHO_DE_FABRICA;
 
   constructor(@Inject(DB) private readonly db: Database) {}
 
@@ -51,9 +64,23 @@ export class ZonesService implements OnModuleInit {
         waves: row.waves,
         polygon: row.polygon,
         esReferencia: row.esReferencia,
+        ...centroYRadioDe((row.polygon.coordinates[0] ?? []).map(([lng, lat]) => ({ lat, lng }))),
       }));
 
     this.logger.log(`Zonas cargadas en memoria: ${this.cache.length}`);
+
+    // Los ajustes del despacho, de la misma ida: sin fila valen los de fábrica.
+    const [fila] = await this.db.select().from(dispatchSettings).limit(1);
+    this.ajustes = fila
+      ? {
+          rondas: [...fila.rondas].sort((a, b) => a.wave - b.wave) as AjustesDespacho['rondas'],
+          rondasRurales: [...(fila.rondasRurales ?? AJUSTES_DESPACHO_DE_FABRICA.rondasRurales)].sort(
+            (a, b) => a.wave - b.wave,
+          ) as AjustesDespacho['rondasRurales'],
+          lejanos: { candidatos: fila.lejanosCandidatos, hastaKm: fila.lejanosKm, margenKm: fila.lejanosMargenKm },
+          posicionMaximaMin: fila.posicionMaximaMin,
+        }
+      : AJUSTES_DESPACHO_DE_FABRICA;
   }
 
   all(): LoadedZone[] {
@@ -72,7 +99,33 @@ export class ZonesService implements OnModuleInit {
   classify(point: Point): LoadedZone | undefined {
     // GeoJSON va en [lng, lat]; confundir el orden es el error clásico aquí.
     const coordinates: [number, number] = [point.lng, point.lat];
-    return this.cache.find((zone) => booleanPointInPolygon(coordinates, zone.polygon));
+    // Los barrios vecinos se pisan en el borde: gana el del centro más cercano.
+    return this.cache
+      .filter((zone) => booleanPointInPolygon(coordinates, zone.polygon))
+      .sort((a, b) => haversineKm(point, a.center) - haversineKm(point, b.center))[0];
+  }
+
+  /**
+   * La zona de un punto para despachar y para las estadísticas: la que lo
+   * contiene o, si no cae en ninguna, la más cercana (midiendo hasta su
+   * borde) que lo tenga a su alcance: 1 km un barrio, 3 km una vereda
+   * (`ZONA_CERCANA_MAX_KM`).
+   *
+   * No decide la cobertura —eso sigue siendo `classify` más Google, en
+   * `GeocodingService.cobertura`—: aquí solo llegan puntos ya aceptados.
+   */
+  masCercana(point: Point): { zona: LoadedZone; dentro: boolean; aKm: number } | undefined {
+    const dentro = this.classify(point);
+    if (dentro) return { zona: dentro, dentro: true, aKm: 0 };
+
+    let mejor: { zona: LoadedZone; aKm: number } | undefined;
+    for (const zona of this.cache) {
+      const aKm = Math.max(0, haversineKm(point, zona.center) - zona.radiusKm);
+      if (aKm > ZONA_CERCANA_MAX_KM[zona.kind]) continue;
+      if (!mejor || aKm < mejor.aKm) mejor = { zona, aKm };
+    }
+    if (!mejor) return undefined;
+    return { zona: mejor.zona, dentro: false, aKm: Math.round(mejor.aKm * 100) / 100 };
   }
 
   /**
@@ -84,17 +137,25 @@ export class ZonesService implements OnModuleInit {
    */
   boundingBox(): { south: number; west: number; north: number; east: number } | undefined {
     const puntos = this.cache.flatMap((zona) => zona.polygon.coordinates.flat());
-    if (puntos.length === 0) return undefined;
+    // Sin zonas (se pueden quitar todas, 30/11/2026), el municipio entero.
+    if (puntos.length === 0) return CAJA_DEL_MUNICIPIO;
 
     // GeoJSON va en [lng, lat].
     const lngs = puntos.map(([lng]) => lng);
     const lats = puntos.map(([, lat]) => lat);
 
+    /*
+     * Las zonas más el municipio entero (30/11/2026). Con solo las zonas, el
+     * rectángulo dejaba fuera el norte de Paipa —Palermo, Peña Amarilla,
+     * El Diamante—, donde no hay ninguna dibujada: una dirección de allá que
+     * Google devolviera sin decir el municipio se descartaba, y la búsqueda
+     * se sesgaba hacia donde sí había zonas.
+     */
     return {
-      south: Math.min(...lats),
-      west: Math.min(...lngs),
-      north: Math.max(...lats),
-      east: Math.max(...lngs),
+      south: Math.min(...lats, CAJA_DEL_MUNICIPIO.south),
+      west: Math.min(...lngs, CAJA_DEL_MUNICIPIO.west),
+      north: Math.max(...lats, CAJA_DEL_MUNICIPIO.north),
+      east: Math.max(...lngs, CAJA_DEL_MUNICIPIO.east),
     };
   }
 
@@ -114,7 +175,8 @@ export class ZonesService implements OnModuleInit {
   puntoDeReferencia(): Point | undefined {
     const zona =
       this.cache.find((z) => z.esReferencia) ?? this.cache.find((z) => z.kind === 'urbano') ?? this.cache[0];
-    if (!zona) return undefined;
+    // Sin zonas (se pueden quitar todas, 30/11/2026), la plaza principal.
+    if (!zona) return CENTRO_URBANO;
 
     // El centro del rectángulo que la envuelve: en un círculo es el centro
     // exacto, y el promedio de vértices contaba dos veces el de cierre.
@@ -127,19 +189,36 @@ export class ZonesService implements OnModuleInit {
     };
   }
 
-  /** Parámetros de la oleada N para una zona, con respaldo razonable. */
-  waveConfig(zoneId: string | null, wave: 1 | 2 | 3): WaveConfig {
-    const zone = zoneId ? this.byId(zoneId) : undefined;
-    const configured = zone?.waves.find((w) => w.wave === wave);
-    if (configured) return configured;
+  /**
+   * Los ajustes del despacho, una sola regla para toda la ciudad (26/11/2026).
+   *
+   * El despacho es por cercanía —todos los taxis del rango, y el rango se va
+   * ampliando— y no depende de en qué barrio cae el punto: los barrios son
+   * para las estadísticas. Los ajustes viven en `dispatch_settings` y se
+   * cambian desde el panel; se cargan en memoria junto con las zonas.
+   */
+  ajustesDespacho(): AjustesDespacho {
+    return this.ajustes;
+  }
 
-    // Si una zona no tiene configurada la oleada, se usa un valor creciente
-    // en vez de dejar la carrera sin despachar.
-    const fallback: Record<1 | 2 | 3, WaveConfig> = {
-      1: { wave: 1, radiusKm: 2, candidates: 3, timeoutSeconds: 45 },
-      2: { wave: 2, radiusKm: 5, candidates: 6, timeoutSeconds: 60 },
-      3: { wave: 3, radiusKm: 15, candidates: 12, timeoutSeconds: 90 },
-    };
-    return fallback[wave];
+  /** Los parámetros de la ronda N, urbana o rural. */
+  waveConfig(wave: 1 | 2 | 3, rural = false): WaveConfig {
+    const rondas = rural ? this.ajustes.rondasRurales : this.ajustes.rondas;
+    const deFabrica = rural ? AJUSTES_DESPACHO_DE_FABRICA.rondasRurales : AJUSTES_DESPACHO_DE_FABRICA.rondas;
+    return rondas.find((r) => r.wave === wave) ?? deFabrica[wave - 1]!;
+  }
+
+  /**
+   * Si una carrera se despacha con las rondas rurales (30/11/2026).
+   *
+   * Rural es la que cae en una zona rural, y también la que no cae en
+   * ninguna: en Paipa lo que está fuera de los barrios del casco urbano es
+   * campo. Sin ninguna zona urbana cargada no se sabe dónde empieza el
+   * campo, y entonces todo se trata como urbano, que es lo de siempre.
+   */
+  esRural(zoneId: string | null | undefined): boolean {
+    const zona = zoneId ? this.byId(zoneId) : undefined;
+    if (zona) return zona.kind === 'rural';
+    return this.cache.some((z) => z.kind === 'urbano');
   }
 }

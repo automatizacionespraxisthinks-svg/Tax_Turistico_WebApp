@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { Pool } from 'pg';
 import { haversineKm } from '@tax/shared';
+import { CENTRO } from './coordenadas';
 
 /**
  * El destino que se descubre al final.
@@ -53,7 +54,6 @@ async function pasarTiempoABordo(rideId: string): Promise<void> {
   ]);
 }
 
-const CENTRO = { lat: 5.7803, lng: -73.1142 };
 /** Unos 2 km al noreste, dentro de la zona Centro. */
 const DONDE_TERMINA = { lat: 5.7865, lng: -73.1075 };
 

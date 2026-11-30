@@ -197,6 +197,97 @@
       "when": 1795282539530,
       "tag": "0027_cancelacion_del_conductor_relanza",
       "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1795535800000,
+      "tag": "0028_carreras_desde_la_oficina",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1795700108461,
+      "tag": "0029_ajustes_de_despacho",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1795704081955,
+      "tag": "0030_vencimientos_del_vehiculo",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1795705640425,
+      "tag": "0031_campos_adicionales",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1795823499827,
+      "tag": "0032_capacidades_y_medio_de_pago",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1795824892769,
+      "tag": "0033_reglas_de_flota",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1795857800805,
+      "tag": "0034_quien_creo_la_carrera",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1795948100435,
+      "tag": "0035_documentos_y_fichas",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1795950619672,
+      "tag": "0036_cargas_de_documentos",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1795952975641,
+      "tag": "0037_version_de_la_app",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1795956575641,
+      "tag": "0038_sin_ubicacion_20_minutos",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1796052644438,
+      "tag": "0039_rondas_rurales",
+      "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "7",
+      "when": 1796054229813,
+      "tag": "0040_veredas_de_paipa",
+      "breakpoints": true
     }
   ]
 }

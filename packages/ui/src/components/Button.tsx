@@ -24,7 +24,7 @@ const VEIL = 'hover:brightness-90 active:brightness-[0.82]';
 
 const VARIANT: Record<ButtonVariant, string> = {
   primary:
-    'bg-accent text-on-accent border border-transparent hover:bg-accent-hover active:bg-accent-active shadow-sm',
+    'bg-accent text-on-brand border border-transparent hover:bg-accent-hover active:bg-accent-active shadow-sm',
   secondary:
     'bg-surface text-ink border border-line hover:border-line-strong hover:bg-surface-sunk',
   /** Blanco con borde de tinta de 2 px: la acción secundaria grande de la PWA. */
@@ -36,7 +36,7 @@ const VARIANT: Record<ButtonVariant, string> = {
     'bg-transparent text-[var(--t-critical-ink)] border border-transparent hover:bg-[var(--t-critical-bg)]',
   danger:
     'bg-transparent text-[var(--t-critical-ink)] border border-[var(--t-critical-line)] hover:bg-[var(--t-critical-bg)]',
-  'success-solid': `bg-success text-on-accent border border-transparent shadow-sm ${VEIL}`,
+  'success-solid': `bg-estado-disponible text-on-accent border border-transparent shadow-sm ${VEIL}`,
   'danger-solid': `bg-danger-fill text-on-accent border border-transparent shadow-sm ${VEIL}`,
 };
 
@@ -127,6 +127,12 @@ export const IconButton = forwardRef<HTMLButtonElement, ButtonProps & { label: s
         size={size}
         className={cn('aspect-square px-0', size === 'sm' ? 'w-7' : size === 'lg' ? 'w-11' : 'w-9', className)}
         {...rest}
+        /*
+         * El relleno va en línea, no solo como clase: `px-0` perdía contra el
+         * `px-…` del tamaño y, con el botón cuadrado, al icono le quedaban 2 px
+         * de ancho. La X de cerrar se veía como un punto (26/11/2026).
+         */
+        style={{ paddingInline: 0, ...rest.style }}
       />
     );
   },

@@ -1,4 +1,4 @@
-import { api } from './client';
+import { ApiError, api } from './client';
 
 /**
  * Reporte de posición (§6, §9.2).
@@ -45,9 +45,35 @@ export interface PositionWatcher {
 /** Punto de respaldo SOLO en desarrollo, cuando el navegador niega el GPS. */
 const DEV_FALLBACK = { lat: 5.7803, lng: -73.1142 };
 
+/**
+ * Más imprecisa que esto, la lectura es de antenas o wifi, no de GPS: puede
+ * caer a un kilómetro de donde está el taxi.
+ */
+const PRECISION_MAXIMA_M = 100;
+
+/** Cuánto vale una lectura buena para seguir descartando las imprecisas. */
+const VIGENCIA_DE_LA_BUENA_MS = 30_000;
+
+/**
+ * Una lectura más vieja que esto no se manda como «posición de ahora»: se
+ * pide otra al GPS. Antes, al volver a la aplicación se reenviaba la última
+ * guardada —de media hora, si el teléfono estuvo bloqueado— y el servidor la
+ * sellaba como recién llegada.
+ */
+const LECTURA_VIGENTE_MS = 20_000;
+
+/** Envíos fallidos seguidos a partir de los cuales se le avisa al conductor. */
+const FALLOS_PARA_AVISAR = 5;
+
 export function watchPosition(options: {
   onError?: (message: string) => void;
   onSent?: () => void;
+  /**
+   * La API rechazó la posición (sin turno, sesión vencida): no es la señal.
+   * La aplicación tiene que preguntar el estado real, no decirle al
+   * conductor que revise los datos.
+   */
+  onRejected?: () => void;
   /** Cada lectura del GPS, también las que no toca enviar. */
   onPosition?: (point: { lat: number; lng: number }) => void;
   /**
@@ -61,14 +87,26 @@ export function watchPosition(options: {
   let rideId: string | undefined;
   let lastPoint: { lat: number; lng: number } | undefined;
   let lastAccuracy: number | undefined;
+  /** Cuándo llegó la última lectura que se aceptó (la de `lastPoint`). */
+  let lastReadingAt = 0;
+  /** Cuándo llegó la última lectura precisa, para descartar las malas cerca de ella. */
+  let lastGoodAt = 0;
   let lastSentAt = 0;
+  let fallosSeguidos = 0;
+  let avisado = false;
   let watchId: number | undefined;
   let fallbackTimer: number | undefined;
+  let latido: number | undefined;
+  let pidiendo = false;
+  /** Tras `stop()` nada más sale: una lectura en vuelo puede llegar después. */
+  let detenido = false;
+  let ultimoRechazo = 0;
 
   const intervalMs = () =>
     (rideId ? options.intervals().ride : options.intervals().idle) * 1000;
 
   const enviar = (point: { lat: number; lng: number }, accuracyMeters?: number) => {
+    if (detenido) return;
     lastSentAt = Date.now();
 
     void api
@@ -77,23 +115,89 @@ export function watchPosition(options: {
         accuracyMeters: accuracyMeters ? Math.round(accuracyMeters) : undefined,
         rideId,
       })
-      .then(() => options.onSent?.())
-      .catch(() => {
-        // Una posición perdida no se reintenta: la siguiente llega en
-        // segundos y vale más que la vieja. Encolarlas llenaría la cola de
-        // datos ya caducados.
+      .then(() => {
+        fallosSeguidos = 0;
+        avisado = false;
+        options.onSent?.();
+      })
+      .catch((error: unknown) => {
+        if (detenido) return;
+        // Un «no» del servidor no es falta de señal: se pregunta el estado
+        // real, como mucho una vez cada medio minuto.
+        if (error instanceof ApiError && !error.isRetryable) {
+          if (Date.now() - ultimoRechazo > 30_000) {
+            ultimoRechazo = Date.now();
+            options.onRejected?.();
+          }
+          return;
+        }
+        /*
+         * Una posición perdida no se reintenta: la siguiente llega en
+         * segundos y vale más que la vieja. Pero si se pierden varias
+         * seguidas, el conductor tiene que saberlo (30/11/2026): la oficina
+         * deja de verlo, no le llegan las carreras cercanas y a los veinte
+         * minutos se le cierra el turno. Antes esto pasaba en silencio.
+         */
+        fallosSeguidos += 1;
+        if (fallosSeguidos >= FALLOS_PARA_AVISAR && !avisado) {
+          avisado = true;
+          options.onError?.('Tu ubicación no está llegando a la oficina. Revisa los datos del celular.');
+        }
       });
   };
 
   const report = (lat: number, lng: number, accuracyMeters?: number) => {
+    if (detenido) return;
+    const ahora = Date.now();
+    /*
+     * Una lectura por antenas no reemplaza a una buena reciente (30/11/2026):
+     * movería el taxi en el mapa y le cambiaría las carreras cercanas. Si no
+     * hay ninguna buena reciente (bajo techo, GPS arrancando), vale la que
+     * haya: una posición aproximada es mejor que ninguna.
+     */
+    const imprecisa = accuracyMeters !== undefined && accuracyMeters > PRECISION_MAXIMA_M;
+    if (imprecisa && ahora - lastGoodAt < VIGENCIA_DE_LA_BUENA_MS) return;
+    if (!imprecisa) lastGoodAt = ahora;
+
     // Se recuerda siempre, aunque toque no enviarla todavía: los comandos de
     // la carrera la necesitan para registrar dónde estaba el conductor.
     lastPoint = { lat, lng };
     lastAccuracy = accuracyMeters;
+    lastReadingAt = ahora;
     options.onPosition?.(lastPoint);
 
-    if (Date.now() - lastSentAt < intervalMs()) return;
+    if (ahora - lastSentAt < intervalMs()) return;
     enviar(lastPoint, accuracyMeters);
+  };
+
+  /**
+   * Una lectura nueva, pedida al GPS (30/11/2026).
+   *
+   * `watchPosition` solo entrega lecturas cuando el navegador quiere, y con
+   * el taxi parqueado puede pasar mucho sin ninguna: la oficina lo veía como
+   * «sin ubicación» estando en servicio, y con el cierre de turno a los
+   * veinte minutos lo perdía. Se pide una de verdad, no se reenvía la vieja.
+   */
+  const pedirLectura = () => {
+    if (detenido || pidiendo || !('geolocation' in navigator)) return;
+    pidiendo = true;
+    // Por si el navegador no llama a ninguna de las dos (permiso sin
+    // contestar, página suspendida): que no deje de pedir para siempre.
+    const seguro = window.setTimeout(() => {
+      pidiendo = false;
+    }, 20_000);
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        window.clearTimeout(seguro);
+        pidiendo = false;
+        report(position.coords.latitude, position.coords.longitude, position.coords.accuracy);
+      },
+      () => {
+        window.clearTimeout(seguro);
+        pidiendo = false;
+      },
+      { enableHighAccuracy: true, maximumAge: 10_000, timeout: 15_000 },
+    );
   };
 
   if ('geolocation' in navigator) {
@@ -120,14 +224,21 @@ export function watchPosition(options: {
       },
       { enableHighAccuracy: true, maximumAge: 5_000, timeout: 15_000 },
     );
+
+    // El latido: si en dos cadencias no salió nada, se pide una lectura nueva.
+    latido = window.setInterval(() => {
+      if (Date.now() - lastSentAt >= 2 * intervalMs()) pedirLectura();
+    }, 5_000);
   } else {
     options.onError?.('Este dispositivo no tiene ubicación.');
   }
 
   return {
     stop: () => {
+      detenido = true;
       if (watchId !== undefined) navigator.geolocation.clearWatch(watchId);
       if (fallbackTimer !== undefined) window.clearInterval(fallbackTimer);
+      if (latido !== undefined) window.clearInterval(latido);
     },
     setRideId: (next) => {
       rideId = next;
@@ -136,9 +247,12 @@ export function watchPosition(options: {
       lastSentAt = 0;
     },
     flush: () => {
-      if (lastPoint) enviar(lastPoint, lastAccuracy);
-      // Sin ninguna lectura todavía: que salga sola la primera que llegue.
-      else lastSentAt = 0;
+      // Solo si la lectura es de ahora mismo; si no, se pide una nueva.
+      if (lastPoint && Date.now() - lastReadingAt < LECTURA_VIGENTE_MS) enviar(lastPoint, lastAccuracy);
+      else {
+        lastSentAt = 0;
+        pedirLectura();
+      }
     },
     last: () => lastPoint,
   };
