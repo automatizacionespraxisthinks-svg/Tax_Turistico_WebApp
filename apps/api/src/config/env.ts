@@ -58,9 +58,9 @@ const envSchema = z.object({
   VAPID_PRIVATE_KEY: z.string().min(20).optional(),
   /**
    * Contacto que el servicio de push usa si hay un problema con los envíos.
-   * En SogaTaxi se quitó el valor por defecto porque era el de Tax Turístico;
-   * aquí es el nuestro, y quitarlo dejaría sin arrancar a una instalación que
-   * tiene claves VAPID y nunca puso esta variable (30/11/2026).
+   * Tiene valor por defecto a propósito (30/11/2026): sin él, una
+   * instalación que tiene claves VAPID y nunca puso esta variable dejaría de
+   * arrancar.
    */
   VAPID_SUBJECT: z.string().startsWith('mailto:').default('mailto:soporte@taxturistico.co'),
 

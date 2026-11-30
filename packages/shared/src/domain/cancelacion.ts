@@ -78,9 +78,9 @@ export const CANCELABLE_POR_EL_CONDUCTOR = ['ASSIGNED', 'DRIVER_ARRIVED'] as con
  * justificación adecuada.
  *  - «Otro motivo» es cancelar sin una causa de la lista: se sanciona.
  *  - Falla mecánica, accidente o emergencia son fuerza mayor: no se
- *    sancionan, aunque se repitan en el día. SogaTaxi sanciona desde la
- *    segunda del día; aquí la empresa prefirió no hacerlo. La oficina ve
- *    cada cancelación con su motivo y puede sancionar a mano si ve abuso.
+ *    sancionan, aunque se repitan en el día: la empresa prefirió no
+ *    sancionar la repetición. La oficina ve cada cancelación con su motivo
+ *    y puede sancionar a mano si ve abuso.
  *  - «El cliente no aparece» no se sanciona, pero solo se puede marcar con el
  *    taxi ya en el punto (`puedeMarcarClienteNoAparece`).
  *

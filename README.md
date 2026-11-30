@@ -118,7 +118,7 @@ archivo al compilar (`packages/ui/marca.vite.ts`).
 - **Gráficas.** Colores de serie en orden fijo (azul, verde, ámbar), nunca
   ciclados. El rojo no entra en el orden: lo lleva a mano la serie que mide
   algo fuera de objetivo, como el p95.
-- **Un color, un significado** (traído de SogaTaxi el 30/11/2026). Cada estado
+- **Un color, un significado** (desde el 30/11/2026). Cada estado
   de la carrera y del taxi tiene un color propio que no se usa para nada más:
   verde disponible, gris pausa, naranja buscando taxi, azul en camino, morado
   en el lugar y azul petróleo en curso; el rojo es solo de alertas y el

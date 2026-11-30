@@ -9,7 +9,7 @@
    sistema en modo oscuro. Los valores hexadecimales solo viven en este
    archivo; ningún componente codifica un color, todos leen estas variables.
 
-   Un color, un significado (traído de Tax Turístico el 30/11/2026): cada estado
+   Un color, un significado (desde el 30/11/2026): cada estado
    de la carrera y del taxi tiene su color y no se usa para nada más. La
    lista está abajo, en «Un color, un significado».
 
@@ -38,9 +38,9 @@
   --brand-ink: #005F97;       /* azul oscuro: texto «de marca» sobre blanco, 6,8:1 */
   --brand-strong: #0070B2;
 
-  /* Dorado de «por revisar, por vencer» (30/11/2026). En Tax Turístico es el
-     mismo de la marca, que allá es amarilla; aquí la marca es azul y el
-     aviso necesita su propio tono, distinto del naranja de «buscando». */
+  /* Dorado de «por revisar, por vencer» (30/11/2026). La marca es azul, y el
+     aviso necesita su propio tono, distinto del azul de la marca y del
+     naranja de «buscando». */
   --aviso-ink: #7A5B00;       /* texto sobre blanco, 6,3:1 */
   --aviso-tint: #FBF1D3;
   --aviso-line: #E9CF86;
