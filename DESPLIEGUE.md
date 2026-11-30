@@ -278,19 +278,27 @@ Tres cosas que se equivocan siempre:
 - **`OLEADA_FINAL_A_TODOS` ya no existe** (26/11/2026). Era una ronda de prueba
   que avisaba a toda la flota y hacía cruzar la ciudad. Si sigue puesta en el
   entorno, la API la ignora; se puede borrar.
-- **Despacho por cercanía** (26/11/2026). No depende de la zona ni de
-  variables de entorno: se ajusta en el panel, en *Zonas → Despacho por
-  cercanía*, y se guarda en la tabla `dispatch_settings` (la crea la
-  migración 0029; vacía, valen los valores de fábrica). Tres rondas avisan a
-  **todos** los taxis disponibles a 1 km, luego hasta 2 km y luego hasta 3 km,
-  y se la lleva el primero que acepta. Si en las tres no hubo ningún taxi a
-  quien avisar —una vereda, la madrugada—, se avisa a los más cercanos que
-  haya (hasta 3, a una distancia parecida a la del primero, y en cada
-  reintento se suman los siguientes), hasta 40 km; si sí hubo y nadie aceptó,
-  la carrera se relanza cerca. Un taxi que lleva más de 30 minutos sin
-  reportar su ubicación no recibe ofertas.
-  Los barrios y las veredas solo sirven para las estadísticas. Un conductor en pausa no la recibe, y quien rechazó la
-  carrera tampoco.
+- **Despacho por cercanía** (26/11/2026, rondas rurales desde el 30/11/2026).
+  No depende de variables de entorno: se ajusta en el panel, en *Despacho y
+  zonas → Despacho*, y se guarda en la tabla `dispatch_settings` (la crea la
+  migración 0029; vacía, valen los valores de fábrica). Se despacha en todo
+  el municipio de Paipa: lo que decide si un punto tiene servicio es el
+  límite municipal, no las zonas. Tres rondas avisan a **todos** los taxis
+  disponibles dentro de su radio y se la lleva el primero que acepta:
+  - casco urbano: 1 km (25 s), luego 2 km (30 s) y luego 3 km (40 s);
+  - veredas: 5 km (70 s), luego 10 km (90 s) y luego 20 km (120 s).
+
+  Si en las tres no hubo ningún taxi a quien avisar —una vereda, la
+  madrugada—, se avisa a los más cercanos que haya (hasta 3, a una distancia
+  parecida a la del primero, y en cada reintento se suman los siguientes),
+  hasta 40 km; si sí hubo y nadie aceptó, la carrera se relanza cerca.
+  Un taxi que lleva más de 20 minutos sin reportar su ubicación no recibe
+  ofertas y, además, se le cierra el turno (la app le avisa 5 minutos antes).
+  **Las zonas (barrios y veredas) son para las estadísticas.** Lo único que
+  aportan al despacho es elegir el juego de rondas: si la carrera cae en una
+  vereda van las rurales, y si no, las urbanas. No filtran taxis ni limitan
+  dónde se presta el servicio. Un conductor en pausa no recibe la oferta, y
+  quien rechazó la carrera tampoco.
 - **`GOOGLE_GEOCODING_API_KEY`** convierte las direcciones que el cliente
   escribe por WhatsApp en coordenadas. Necesita la API de Geocoding
   habilitada en el proyecto de Google. **Es opcional**: sin ella la API no
@@ -410,8 +418,8 @@ La aplicación se ofrece a sí misma, distinto en cada sistema:
 
 **En iPhone instalar no es opcional**: Web Push solo funciona con la
 aplicación en la pantalla de inicio (iOS 16.4+). Un conductor que la use desde
-Safari no recibirá ofertas con el teléfono bloqueado, y la oleada 1 dura 45
-segundos.
+Safari no recibirá ofertas con el teléfono bloqueado, y la primera ronda del
+casco urbano dura 25 segundos.
 
 Dile a los conductores de iPhone que **la instalen antes de entrar**: la
 aplicación instalada tiene su propio almacenamiento, separado del de Safari,
@@ -424,14 +432,17 @@ vez dentro. La pantalla ya lo advierte.
 
 ### 4.1 Siembra las zonas
 
-La base está vacía: sin zonas no hay dónde despachar. Desde el terminal del
-contenedor `tax-api` en Dokploy:
+La base está vacía. Las zonas no deciden dónde se despacha (eso lo marca el
+límite del municipio), pero hacen falta para las estadísticas por sector y
+para que las carreras de vereda usen las rondas rurales. Desde el terminal
+del contenedor `tax-api` en Dokploy:
 
 ```bash
 node dist/cli/sembrar-produccion.js
 ```
 
-Crea la zona provisional de Paipa (el casco urbano, «Centro») con su factor de tortuosidad y sus oleadas. Es
+Crea las siete zonas de Paipa: «Centro», «Lago Sochagota», «Zona termal» y las
+veredas Canocas, El Salitre, Palermo y Toibita. Es
 idempotente: repetirlo no duplica nada. Ya no siembra tarifas: el sistema no
 maneja precios.
 
@@ -651,7 +662,7 @@ inactivo.
 ### 4.4.1 Carga el catálogo de lugares
 
 Las señas («frente al hospital», «la terminal») solo se reconocen si el lugar
-está en el catálogo. Se agregan uno a uno en *Zonas › Catálogo de lugares*, o
+está en el catálogo. Se agregan uno a uno en *Despacho y zonas › Lugares*, o
 muchos de una vez desde un GeoJSON de puntos, con `nombre` y `alias`:
 
 ```bash
@@ -659,9 +670,13 @@ node dist/cli/generar-sql-lugares.js puntos.geojson carga-lugares.sql
 ```
 
 El SQL se ejecuta entero en la base «tax», como el del listado maestro, y
-cumple las reglas del panel: cada lugar entra en la zona donde cae y con su
-tipo, ningún nombre ni palabra clave se repite, y **lo que cae fuera de toda
-zona no se carga** (allí no se despacha). Al final dice qué pasó con cada uno.
+cumple las reglas del panel: ningún nombre ni palabra clave se repite, y cada
+lugar entra en la zona donde cae o, si no cae en ninguna, en la más cercana
+que lo tenga a su alcance (1 km un barrio, 3 km una vereda), con el tipo de
+esa zona. **Lo que queda fuera de toda zona también se carga, «sin zona»**:
+el despacho es por cercanía y no la necesita. Ojo: este script **no**
+comprueba que el punto esté dentro de Paipa (el panel sí lo hace); revisa
+el GeoJSON antes de cargarlo. Al final dice qué pasó con cada uno.
 Se puede volver a ejecutar: lo que ya está se actualiza. Para probar sin
 guardar, se cambia el COMMIT del final por ROLLBACK.
 
