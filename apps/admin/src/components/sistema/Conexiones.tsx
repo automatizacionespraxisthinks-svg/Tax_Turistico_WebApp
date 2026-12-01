@@ -94,6 +94,7 @@ export function Conexiones() {
   const google = useGeocodificador();
   const [verGoogle, setVerGoogle] = useState(false);
   const [revisando, setRevisando] = useState(false);
+  const [quitando, setQuitando] = useState<string | null>(null);
   const conexiones = useQuery({
     queryKey: ['conexiones'],
     queryFn: () => api.get<Respuesta>('/v1/admin/system/conexiones'),
@@ -146,6 +147,26 @@ export function Conexiones() {
     }
   };
 
+  /*
+   * Quitar una línea que ya no existe en WAHA (01/12/2026). La función ya
+   * estaba en la API y en el estado del panel, pero ningún botón la usaba:
+   * una sesión borrada en WAHA quedaba para siempre en rojo arriba. Solo
+   * sale en las líneas «Ya no existe en WAHA»; una viva no se puede quitar
+   * (el monitor la volvería a escribir al minuto) y la API lo rechaza igual.
+   */
+  const quitar = async (id: string, nombre: string) => {
+    if (!window.confirm(`¿Quitar la línea «${nombre}»? Ya no existe en WAHA. Queda anotado en la bitácora.`)) return;
+    setQuitando(id);
+    try {
+      await actions.quitarLinea(id);
+      toast.push({ tone: 'positive', title: `Línea «${nombre}» quitada` });
+    } catch (causa) {
+      toast.push({ tone: 'critical', title: 'No se pudo quitar', description: causa instanceof ApiError ? causa.message : undefined });
+    } finally {
+      setQuitando(null);
+    }
+  };
+
   const caidas = lineas.filter((l) => !l.connected).length;
   const g = google.data;
   const estadoGoogle: Estado = !g ? 'apagado' : g.estado === 'ok' ? 'ok' : g.estado === 'sin_clave' ? 'apagado' : g.estado === 'sin_verificar' ? 'aviso' : 'fallo';
@@ -184,9 +205,15 @@ export function Conexiones() {
               {lineas.map((l) => (
                 <li key={l.id} className="flex items-center gap-3 px-3 py-2">
                   <span className={cn('size-2.5 shrink-0 rounded-full', l.connected ? 'bg-ink' : 'bg-[var(--danger-fill)]')} />
-                  <span className="min-w-0 flex-1 truncate font-medium text-ink">{l.label}</span>
-                  <span className="tnum text-caption text-ink-muted">{l.phone ?? 'sin número'}</span>
+                  <span className="min-w-[4.5rem] flex-1 truncate font-medium text-ink">{l.label}</span>
+                  {/* Una que ya no existe no tiene número que mostrar: deja sitio al botón. */}
+                  {l.status === 'missing' ? null : <span className="tnum text-caption text-ink-muted">{l.phone ?? 'sin número'}</span>}
                   <span className={cn('text-caption font-semibold', l.connected ? 'text-ink' : 'text-danger')}>{WAHA_STATUS_LABEL[l.status]}</span>
+                  {l.status === 'missing' ? (
+                    <Button size="sm" variant="secondary" loading={quitando === l.id} onClick={() => void quitar(l.id, l.label)}>
+                      Quitar
+                    </Button>
+                  ) : null}
                 </li>
               ))}
             </ul>
