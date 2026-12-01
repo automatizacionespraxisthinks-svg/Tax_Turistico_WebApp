@@ -14,7 +14,7 @@ import {
 import { REDIS, redisKeys } from '../../redis/redis.module';
 import { loadEnv } from '../../config/env';
 import { ZonesService } from './zones.service';
-import { dentroDelMunicipio } from '../../db/limite-municipal';
+import { cercaDelMunicipio, dentroDelMunicipio, distanciaAlMunicipioKm } from '../../db/limite-municipal';
 
 export interface DireccionResuelta {
   point: Point;
@@ -370,8 +370,10 @@ export class GeocodingService implements OnModuleInit {
    *  2. Google, con geocodificación inversa: el municipio del punto. Si dice
    *     Paipa, entra; si dice otro (Duitama, Tunja), no.
    *  3. Si Google no puede contestar (sin clave, caído, sin resultado), el
-   *     rectángulo que envuelve las zonas: no se le niega el taxi a nadie por
-   *     una caída de Google, y un punto en otro departamento sigue fuera.
+   *     límite del municipio con 0,5 km de tolerancia para el GPS
+   *     (01/12/2026; antes el rectángulo que lo envuelve, que se metía en
+   *     los municipios vecinos): no se le niega el taxi a nadie por una
+   *     caída de Google, y un punto de Duitama o Sotaquirá sigue fuera.
    */
   async cobertura(point: Point): Promise<Cobertura> {
     const enElMunicipio = dentroDelMunicipio(point);
@@ -385,11 +387,13 @@ export class GeocodingService implements OnModuleInit {
       return { dentro, como: 'google', municipio };
     }
 
-    const caja = this.zones.boundingBox();
-    const dentro = Boolean(caja && dentroDe(caja, point));
+    // Sin Google decide el límite del municipio con una tolerancia para el
+    // GPS (01/12/2026). Antes era el rectángulo que lo envuelve, que incluye
+    // pedazos de los municipios vecinos.
+    const dentro = cercaDelMunicipio(point);
     this.logger.warn(
-      { point, motivo, dentro },
-      'Punto fuera de las zonas y Google no dijo el municipio: se decide por el rectángulo de la cobertura',
+      { point, motivo, dentro, aKm: Math.round(distanciaAlMunicipioKm(point) * 100) / 100 },
+      'Punto fuera del límite y Google no dijo el municipio: se decide por el límite con tolerancia',
     );
     return { dentro, como: 'caja', municipio: null };
   }

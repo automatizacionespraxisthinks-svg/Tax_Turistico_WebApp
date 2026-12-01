@@ -115,3 +115,41 @@ export const CAJA_DEL_MUNICIPIO = {
 export function dentroDelMunicipio(point: Point): boolean {
   return pointInPolygon(point, ANILLO);
 }
+
+/**
+ * Cuánto se perdona por fuera del límite cuando Google no puede decir el
+ * municipio (01/12/2026): el error del GPS de un celular y lo que el trazo
+ * simplificado de OpenStreetMap se puede correr.
+ */
+export const TOLERANCIA_DEL_LIMITE_KM = 0.5;
+
+/** Distancia en km de un punto al borde del municipio (0 si está dentro). */
+export function distanciaAlMunicipioKm(point: Point): number {
+  if (dentroDelMunicipio(point)) return 0;
+  // Proyección local plana: a esta escala (decenas de km) el error es de metros.
+  const kmPorGradoLat = 111.195;
+  const kmPorGradoLng = 111.195 * Math.cos((point.lat * Math.PI) / 180);
+  const x = (p: Point) => (p.lng - point.lng) * kmPorGradoLng;
+  const y = (p: Point) => (p.lat - point.lat) * kmPorGradoLat;
+  let minima = Infinity;
+  for (let i = 0; i < ANILLO.length; i++) {
+    const a = ANILLO[i]!;
+    const b = ANILLO[(i + 1) % ANILLO.length]!;
+    const ax = x(a), ay = y(a), bx = x(b), by = y(b);
+    const dx = bx - ax, dy = by - ay;
+    const largo = dx * dx + dy * dy;
+    const t = largo === 0 ? 0 : Math.max(0, Math.min(1, -(ax * dx + ay * dy) / largo));
+    minima = Math.min(minima, Math.hypot(ax + t * dx, ay + t * dy));
+  }
+  return minima;
+}
+
+/**
+ * La cobertura sin Google: dentro del límite o a menos de
+ * `TOLERANCIA_DEL_LIMITE_KM` de él. Antes era el rectángulo que envuelve el
+ * municipio, y ese rectángulo se mete en Duitama, Sotaquirá y Santa Rosa:
+ * con Google caído o sin clave, una carrera allá se aceptaba.
+ */
+export function cercaDelMunicipio(point: Point): boolean {
+  return distanciaAlMunicipioKm(point) <= TOLERANCIA_DEL_LIMITE_KM;
+}

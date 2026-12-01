@@ -613,6 +613,56 @@ export class DispatchService {
    * temporizador se perdió, bloqueaba al cliente indefinidamente.
    */
   /**
+   * Conductores «En carrera» sin ninguna carrera activa (01/12/2026).
+   *
+   * Terminar, cancelar o soltar una carrera cambia su estado en una
+   * transacción y libera al conductor justo después, aparte. Si la API se
+   * cae o la base falla entre las dos cosas, el conductor se quedaba en
+   * ON_RIDE para siempre: el despacho no lo veía y nada lo arreglaba. Cada
+   * minuto se revisa: con turno abierto vuelve a disponible, sin turno a
+   * fuera de turno.
+   *
+   * Solo los que llevan así más de un minuto según su carrera más reciente,
+   * para no pisar la liberación normal, que tarda milisegundos.
+   */
+  async liberarConductoresSinCarrera(): Promise<number> {
+    const result = await this.db.execute<{ id: string; status: string }>(sql`
+      update drivers d
+         set status = case
+               when exists (select 1 from driver_shifts s where s.driver_id = d.id and s.ended_at is null)
+               then 'AVAILABLE'::driver_status
+               else 'OFF_SHIFT'::driver_status
+             end
+       where d.status = 'ON_RIDE'
+         and not exists (
+           select 1 from rides r
+            where r.driver_id = d.id
+              and r.status in ('ASSIGNED', 'DRIVER_ARRIVED', 'IN_PROGRESS')
+         )
+         and not exists (
+           select 1 from rides r
+            where r.driver_id = d.id and r.updated_at > now() - interval '1 minute'
+         )
+      returning d.id, d.status
+    `);
+    for (const fila of result.rows) {
+      try {
+        // Lo mismo que habría hecho la liberación normal: al suspendido se le
+        // cierra el turno, y al que queda fuera de turno se le borra del mapa.
+        if (fila.status === 'AVAILABLE' && (await this.fleet.suspensionDe(fila.id))) await this.fleet.closeShift(fila.id);
+        else if (fila.status === 'OFF_SHIFT') await this.fleet.olvidarPosicion(fila.id);
+      } catch (error) {
+        this.logger.warn({ err: error, driverId: fila.id }, 'No se pudo terminar de liberar a un conductor');
+      }
+    }
+    if (result.rows.length > 0) {
+      this.logger.warn({ conductores: result.rows }, 'Conductores en carrera sin carrera activa: se liberaron');
+    }
+    return result.rows.length;
+  }
+
+
+  /**
    * Cierra los turnos que se quedaron abiertos sin enviar ubicación
    * (30/11/2026, decisión de la empresa).
    *
@@ -701,7 +751,8 @@ export class DispatchService {
 
         if (await this.fleet.tieneCarreraActiva(turno.driverId)) continue;
 
-        await this.fleet.closeShift(turno.driverId, new Date(ultima));
+        // Justo tomó una carrera: no se cierra (01/12/2026).
+        if (!(await this.fleet.closeShift(turno.driverId, new Date(ultima)))) continue;
         cerrados += 1;
 
         const motivo = `Llevabas ${topeMin} minutos sin enviar ubicación. Abre turno para seguir recibiendo carreras.`;
@@ -1273,6 +1324,18 @@ export class DispatchService {
     eventIds: string[],
     revokedDrivers: string[],
   ): Promise<'aceptada' | 'ya_era_suya'> {
+    /*
+     * Primero la carrera y después el conductor, siempre en ese orden
+     * (01/12/2026). Bloquear la fila del conductor hace que una aceptación y
+     * un cierre de turno (la oficina lo suspende, el barrido del taxi
+     * fantasma, él mismo) no se crucen: el cierre comprobaba «no tiene
+     * carrera», la aceptación entraba en medio y la carrera quedaba asignada
+     * a alguien fuera de turno. El orden es el de la asignación manual, que
+     * ya tiene la carrera bloqueada al llegar aquí: así no hay interbloqueo.
+     */
+    await tx.execute(sql`select 1 from rides where id = ${rideId} for update`);
+    await tx.execute(sql`select 1 from drivers where id = ${driverId} for update`);
+
     const result = await tx.execute<{ id: string; code: string; version: number; pago_electronico: boolean; medio_pago: string; servicio: string | null }>(sql`
       update rides
          set status = 'ASSIGNED',
@@ -1302,12 +1365,21 @@ export class DispatchService {
          -- que le quedó en pantalla, y la carrera salía sin taxi.
          and exists (
            select 1 from driver_shifts s
+             join vehicles v on v.id = s.vehicle_id
             where s.driver_id = ${driverId} and s.ended_at is null
+              -- Con el carro del turno activo (01/12/2026), igual que al
+              -- ofrecer: la oficina pudo desactivarlo con la oferta en pantalla.
+              and v.active
          )
-         -- En pausa no se toma carrera (25/11/2026), aunque le quedara una
-         -- oferta en pantalla.
-         and not exists (
-           select 1 from drivers d where d.id = ${driverId} and d.status = 'PAUSED'
+         -- Solo disponible, activo y sin suspensión (01/12/2026). Antes solo
+         -- se miraba la pausa: un conductor suspendido o desactivado con
+         -- una oferta en pantalla la podía tomar igual.
+         and exists (
+           select 1 from drivers d
+            where d.id = ${driverId}
+              and d.status = 'AVAILABLE'
+              and d.active
+              and (d.suspendido_hasta is null or d.suspendido_hasta <= now())
          )
       returning id, code, version, pago_electronico, medio_pago, servicio
     `);
@@ -1339,13 +1411,31 @@ export class DispatchService {
       if (!turno) {
         throw new AppError('DRIVER_BUSY', 'No tienes turno abierto: abre el turno para tomar carreras.');
       }
+      const [carro] = await tx
+        .select({ active: vehicles.active })
+        .from(driverShifts)
+        .innerJoin(vehicles, eq(vehicles.id, driverShifts.vehicleId))
+        .where(and(eq(driverShifts.driverId, driverId), isNull(driverShifts.endedAt)))
+        .limit(1);
+      if (carro && !carro.active) {
+        throw new AppError('DRIVER_BUSY', 'La oficina desactivó el móvil de tu turno: abre turno en otro vehículo.');
+      }
       const [yo] = await tx
-        .select({ status: drivers.status })
+        .select({ status: drivers.status, active: drivers.active, suspendidoHasta: drivers.suspendidoHasta })
         .from(drivers)
         .where(eq(drivers.id, driverId))
         .limit(1);
       if (yo?.status === 'PAUSED') {
         throw new AppError('DRIVER_BUSY', 'Estás en pausa: vuelve a estar disponible para tomar carreras.');
+      }
+      if (yo && !yo.active) {
+        throw new AppError('DRIVER_BUSY', 'Tu cuenta está desactivada: comunícate con la oficina.');
+      }
+      if (yo && sigueSuspendido(yo.suspendidoHasta)) {
+        throw new AppError('DRIVER_SUSPENDED', `Estás suspendido hasta el ${finDeSuspension(yo.suspendidoHasta!)}.`);
+      }
+      if (yo && yo.status !== 'AVAILABLE') {
+        throw new AppError('DRIVER_BUSY', 'Ya tienes una carrera en curso.');
       }
       throw new AppError('OFFER_NOT_VALID', 'La oferta venció o fue revocada');
     }

@@ -356,7 +356,9 @@ export class FleetService {
     // Quien tenga ahora ese carro lo suelta, salvo que vaya en carrera.
     await this.relevar(vehicle.id, vehicle.plate, driverId);
 
-    if (actual) await this.closeShift(driverId);
+    if (actual && !(await this.closeShift(driverId))) {
+      throw new AppError('DRIVER_BUSY', 'Termina la carrera antes de cambiar de carro.');
+    }
     return this.openShift(driverId, vehicle.plate);
   }
 
@@ -382,7 +384,9 @@ export class FleetService {
     if (await this.tieneCarreraActiva(driverId)) {
       throw new AppError('DRIVER_BUSY', 'Termina la carrera antes de cambiar de conductor.');
     }
-    if (await this.openShiftOf(driverId)) await this.closeShift(driverId);
+    if ((await this.openShiftOf(driverId)) && !(await this.closeShift(driverId))) {
+      throw new AppError('DRIVER_BUSY', 'Termina la carrera antes de cambiar de conductor.');
+    }
   }
 
   /**
@@ -413,7 +417,12 @@ export class FleetService {
       );
     }
 
-    await this.closeShift(otro.driverId);
+    if (!(await this.closeShift(otro.driverId))) {
+      throw new AppError(
+        'DRIVER_BUSY',
+        `El móvil ${plate} está en una carrera con ${otro.name}. Cuando la termine, vuelve a intentarlo.`,
+      );
+    }
     this.realtime.turnoCerrado(otro.driverId, `Otro conductor tomó el móvil ${plate}. Tu turno quedó cerrado.`);
   }
 
@@ -732,8 +741,29 @@ export class FleetService {
    * mandó, no veinte minutos después, para que las horas trabajadas sean
    * las reales.
    */
-  async closeShift(driverId: string, terminoEn?: Date): Promise<void> {
+  /**
+   * Devuelve falso, sin cerrar nada, si en ese instante tiene una carrera
+   * activa (01/12/2026): cada llamador decide si eso es un error para quien
+   * lo pidió (el conductor que cierra turno) o si sigue sin más (la oficina
+   * que suspende: la suspensión ya quedó, y el turno se cierra al terminar
+   * la carrera).
+   */
+  async closeShift(driverId: string, terminoEn?: Date): Promise<boolean> {
     const retiradas = await this.db.transaction(async (tx) => {
+      /*
+       * La misma fila que bloquea la aceptación (01/12/2026): quien llama
+       * comprobó «no tiene carrera» antes, pero una aceptación podía entrar
+       * entre esa comprobación y el cierre. Con la fila bloqueada se mira
+       * otra vez aquí, ya sin carrera posible en medio.
+       */
+      await tx.execute(sql`select 1 from drivers where id = ${driverId} for update`);
+      const [enCarrera] = await tx
+        .select({ id: rides.id })
+        .from(rides)
+        .where(and(eq(rides.driverId, driverId), inArray(rides.status, ACTIVE_RIDE_STATUSES)))
+        .limit(1);
+      if (enCarrera) return null;
+
       await tx
         .update(driverShifts)
         .set({ endedAt: terminoEn ?? new Date() })
@@ -752,10 +782,12 @@ export class FleetService {
         .where(and(eq(rideOffers.driverId, driverId), eq(rideOffers.response, 'pending')))
         .returning({ rideId: rideOffers.rideId });
     });
+    if (retiradas === null) return false;
     for (const { rideId } of retiradas) this.realtime.retirarOfertaDe(driverId, rideId);
 
     // Fuera de turno no se guarda posición: se borra la que hubiera (§9.2).
     await this.olvidarPosicion(driverId);
+    return true;
   }
 
   /**
@@ -941,7 +973,10 @@ export class FleetService {
     await this.redis
       .multi()
       .geoadd(redisKeys.driverPositions, point.lng, point.lat, driverId)
-      .hset(metaKey, { at: String(now), rideId: options.rideId ?? '' })
+      // Las coordenadas tal como llegaron (01/12/2026): Redis guarda la del
+      // GEOADD redondeada a su celda (≈0,6 m), y el borde de una ronda se
+      // decide con la exacta (`findCandidates`).
+      .hset(metaKey, { at: String(now), rideId: options.rideId ?? '', lat: String(point.lat), lng: String(point.lng) })
       /*
        * La clave caduca sola, por si el proceso no se entera de que el turno
        * terminó. Eran 15 minutos, y eso hacía de tope escondido: pasado ese
@@ -1016,7 +1051,15 @@ export class FleetService {
       pickup.lng,
       pickup.lat,
       'BYRADIUS',
-      radiusKm,
+      /*
+       * Un metro de holgura (01/12/2026). Redis guarda cada posición en una
+       * celda de 52 bits (≈0,6 m), así que un taxi justo en el borde —a
+       * 1.000 m de una ronda de 1 km— entraba o no según la celda. La regla
+       * de Tax Turístico es «a esa distancia o menos, entra»; con el metro
+       * se cumple siempre. Frente al error del GPS de un celular (decenas de
+       * metros) no cambia nada más.
+       */
+      radiusKm + 0.001,
       'km',
       'ASC',
       'WITHDIST',
@@ -1037,6 +1080,26 @@ export class FleetService {
     for (const entry of nearby) {
       const [driverId, distance] = entry;
       if (!excluded.has(driverId)) distanceByDriver.set(driverId, Number(distance));
+    }
+
+    /*
+     * El borde exacto (01/12/2026). GEOSEARCH (con su metro de holgura) es
+     * solo el primer filtro; la distancia que vale es la de las coordenadas
+     * que mandó el teléfono, con la misma fórmula de Redis. Así la regla es
+     * exacta: a 200,0 m entra en la ronda de 0,2 km, a 200,1 m no. Si no
+     * están (una posición de antes de este cambio), vale la de Redis.
+     */
+    if (distanceByDriver.size > 0) {
+      const ids = [...distanceByDriver.keys()];
+      const lecturas = await Promise.all(ids.map((id) => this.redis.hmget(redisKeys.driverMeta(id), 'lat', 'lng')));
+      ids.forEach((id, i) => {
+        const [lat, lng] = lecturas[i] ?? [];
+        if (!lat || !lng) return;
+        const exacta = distanciaExactaKm(pickup, { lat: Number(lat), lng: Number(lng) });
+        // Un micrómetro de margen solo por el redondeo de los decimales.
+        if (exacta > radiusKm + 1e-9) distanceByDriver.delete(id);
+        else distanceByDriver.set(id, exacta);
+      });
     }
 
     if (distanceByDriver.size === 0) return [];
@@ -1278,3 +1341,14 @@ export class FleetService {
   }
 }
 
+/** El radio de la Tierra que usa Redis en GEOSEARCH y GEODIST, en km. */
+const RADIO_TIERRA_REDIS_KM = 6372.797560856;
+
+/** Distancia en línea recta (haversine), con la misma fórmula y radio de Redis. */
+export function distanciaExactaKm(a: Point, b: Point): number {
+  const rad = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * rad;
+  const dLng = (b.lng - a.lng) * rad;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(dLng / 2) ** 2;
+  return 2 * RADIO_TIERRA_REDIS_KM * Math.asin(Math.min(1, Math.sqrt(h)));
+}

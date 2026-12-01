@@ -20,12 +20,26 @@ import { users } from './identity';
 import { offerResponse, rideStatus, transitionActor, vehicleType } from './enums';
 
 /**
- * Secuencia del código legible R-2026-004812.
+ * Secuencia del código legible R-2026-004812, la de antes del 01/12/2026.
  *
- * Va en la base y no en el proceso: dos peticiones simultáneas no pueden
- * obtener el mismo número, y el contador sobrevive a los reinicios.
+ * Ya no da el número (lo da `rideCodeCounters`, que vuelve a 1 cada año),
+ * pero se sigue avanzando junto con él: si hubiera que volver a la versión
+ * anterior de la API, esa versión usa esta secuencia y no debe repetir un
+ * código que ya salió.
  */
 export const rideCodeSeq = pgSequence('ride_code_seq', { startWith: 1, increment: 1 });
+
+/**
+ * El consecutivo del código de carrera, uno por año de Colombia (01/12/2026).
+ *
+ * `insert … on conflict do update … returning` bloquea la fila del año hasta
+ * el final de la transacción que crea la carrera: dos carreras simultáneas
+ * no pueden salir con el mismo número, y la primera de enero sale con 1.
+ */
+export const rideCodeCounters = pgTable('ride_code_counters', {
+  year: integer('year').primaryKey(),
+  last: integer('last').notNull(),
+});
 
 /** Una fila por número de WhatsApp (§6). */
 export const customers = pgTable(

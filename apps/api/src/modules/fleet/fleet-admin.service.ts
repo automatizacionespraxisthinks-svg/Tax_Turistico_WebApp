@@ -440,8 +440,9 @@ export class FleetAdminService {
     });
 
     if (!(await this.fleet.tieneCarreraActiva(driverId)) && (await this.hasOpenShift(driverId))) {
-      await this.fleet.closeShift(driverId);
-      this.realtime.turnoCerrado(
+      // Si justo tomó una carrera no se cierra: lo que la oficina cambió ya
+      // quedó, y el turno se cierra al terminar (01/12/2026).
+      if (await this.fleet.closeShift(driverId)) this.realtime.turnoCerrado(
         driverId,
         `La oficina te suspendió hasta el ${finDeSuspension(hasta)}: tu turno quedó cerrado.`,
       );
@@ -824,8 +825,9 @@ export class FleetAdminService {
     // que vaya en carrera (la termina y el siguiente turno ya no podrá).
     const placaDelTurno = await this.fleet.placaDelTurno(driverId);
     if (placaDelTurno && !placas.includes(placaDelTurno) && !(await this.fleet.tieneCarreraActiva(driverId))) {
-      await this.fleet.closeShift(driverId);
-      this.realtime.turnoCerrado(
+      // Si justo tomó una carrera no se cierra: lo que la oficina cambió ya
+      // quedó, y el turno se cierra al terminar (01/12/2026).
+      if (await this.fleet.closeShift(driverId)) this.realtime.turnoCerrado(
         driverId,
         `La oficina ya no te permite el móvil ${placaDelTurno}: tu turno quedó cerrado. Abre turno en uno de tus vehículos.`,
       );
@@ -1025,8 +1027,7 @@ export class FleetAdminService {
         .where(and(eq(driverShifts.vehicleId, vehicleId), isNull(driverShifts.endedAt)))
         .limit(1);
       if (turno && !(await this.fleet.tieneCarreraActiva(turno.driverId))) {
-        await this.fleet.closeShift(turno.driverId);
-        this.realtime.turnoCerrado(
+        if (await this.fleet.closeShift(turno.driverId)) this.realtime.turnoCerrado(
           turno.driverId,
           `La oficina desactivó el móvil ${despues.plate}: tu turno quedó cerrado. Abre turno en otro de tus vehículos.`,
         );

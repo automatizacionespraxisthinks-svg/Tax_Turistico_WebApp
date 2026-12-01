@@ -513,14 +513,20 @@ describe('GeocodingService', () => {
       expect(llamadas).toHaveBeenCalledTimes(1);
     });
 
-    it('si Google no responde, decide el rectángulo de la cobertura', async () => {
+    it('si Google no responde, decide el límite del municipio con 0,5 km de tolerancia', async () => {
       globalThis.fetch = vi.fn(async () => {
         throw new Error('ECONNRESET');
       }) as never;
       const servicio = new GeocodingService(hacerRedis(), hacerZonas({ clasifica: false }));
 
-      expect(await servicio.cobertura(EN_EL_HUECO)).toMatchObject({ dentro: true, como: 'caja' });
-      // Tunja queda fuera del rectángulo.
+      // 270 m al oeste del límite, saliendo del Centro: el error de un GPS.
+      expect(await servicio.cobertura({ lat: 5.7803, lng: -73.1727 })).toMatchObject({ dentro: true, como: 'caja' });
+      // 1,8 km afuera por el mismo lado: ya no es Paipa.
+      expect(await servicio.cobertura({ lat: 5.7803, lng: -73.1907 })).toMatchObject({ dentro: false, como: 'caja' });
+      // Antes el rectángulo que envuelve el municipio aceptaba este punto, a
+      // 2,1 km del límite (01/12/2026).
+      expect(await servicio.cobertura(EN_EL_HUECO)).toMatchObject({ dentro: false, como: 'caja' });
+      // Tunja, lejos.
       expect(await servicio.cobertura({ lat: 5.5353, lng: -73.3678 })).toMatchObject({ dentro: false, como: 'caja' });
     });
   });

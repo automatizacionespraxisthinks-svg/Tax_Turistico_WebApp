@@ -341,18 +341,42 @@ export class RidesService {
         for (const numero of numeros) {
           const rideId = uuidv7();
 
-          // El código legible sale de una secuencia de la base: dos peticiones
-          // simultáneas no pueden obtener el mismo número.
-          // `execute` devuelve el QueryResult de pg, no un array de filas.
-          const sequence = await tx.execute<{ next: string }>(
-            sql`select nextval('ride_code_seq') as next`,
-          );
-          // El año de Paipa, no el del servidor (UTC): el 31/12 después de
-          // las 19:00 salía el código del año siguiente.
-          const code = formatRideCode(
-            Number(new Intl.DateTimeFormat('en-CA', { timeZone: ZONA_HORARIA_LOCAL, year: 'numeric' }).format(new Date())),
-            Number(sequence.rows[0]?.next ?? 0),
-          );
+          /*
+           * El código legible: un consecutivo por año de Colombia, que vuelve
+           * a 1 el 1 de enero (01/12/2026). El año sale de la base en hora de
+           * Bogotá, no del reloj del servidor (UTC): el 31/12 después de las
+           * 19:00 ya es el año siguiente en UTC. La fila del año queda
+           * bloqueada hasta el commit: dos carreras simultáneas no pueden
+           * salir con el mismo número.
+           *
+           * La secuencia de antes se sigue avanzando, solo para que una vuelta
+           * atrás a la versión anterior de la API no repita un código.
+           * `execute` devuelve el QueryResult de pg, no un array de filas.
+           */
+          /*
+           * Nunca por debajo del último código que ya existe ese año: si la
+           * versión anterior de la API (que numera con la secuencia) creó
+           * carreras después de la migración —un despliegue con las dos
+           * vivas un momento, o una vuelta atrás—, el contador se pone al día
+           * solo en vez de repetir un código y tumbar todas las carreras.
+           * La consulta usa el índice único de `code` (prefijo del año).
+           */
+          const consecutivo = await tx.execute<{ year: number; last: number }>(sql`
+            with anio as (
+              select extract(year from now() at time zone ${ZONA_HORARIA_LOCAL})::int as y
+            ), usado as (
+              select coalesce(max(substring(r.code from '([0-9]+)$')::int), 0) as n
+                from rides r, anio
+               where r.code like 'R-' || anio.y || '-%'
+            )
+            insert into ride_code_counters (year, last)
+            select anio.y, usado.n + 1 from anio, usado
+            on conflict (year) do update
+              set last = greatest(ride_code_counters.last, (select n from usado)) + 1
+            returning year, last
+          `);
+          await tx.execute(sql`select setval('ride_code_seq', greatest(nextval('ride_code_seq'), ${consecutivo.rows[0]!.last}))`);
+          const code = formatRideCode(Number(consecutivo.rows[0]!.year), Number(consecutivo.rows[0]!.last));
 
           const [ride] = await tx
             .insert(rides)
@@ -1378,8 +1402,6 @@ export class RidesService {
      */
     opciones: { code?: string; at?: Point; cierre?: string } = {},
   ) {
-    const ride = await this.byId(rideId);
-
     const updated = await this.transition(rideId, 'CANCELLED', actor, {
       note: reason,
       at: opciones.at,
@@ -1407,9 +1429,11 @@ export class RidesService {
     // lectura de arriba (30/11/2026): si alguien aceptó entre las dos, la
     // lectura vieja decía «sin conductor» y el que aceptó se quedaba en
     // ON_RIDE para siempre, sin carrera y sin recibir ofertas.
+    // Solo esa (01/12/2026): la lectura vieja como respaldo podía nombrar a
+    // un conductor que ya la había soltado y estaba en otra carrera, y
+    // liberarlo lo ponía disponible a mitad de camino.
     await this.dispatch.revokeOffers(rideId);
-    const conductor = updated.driverId ?? ride.driverId;
-    if (conductor) await this.dispatch.releaseDriver(conductor);
+    if (updated.driverId) await this.dispatch.releaseDriver(updated.driverId);
 
     return updated;
   }

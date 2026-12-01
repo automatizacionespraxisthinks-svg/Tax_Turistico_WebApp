@@ -59,6 +59,9 @@ export class DispatchProcessor extends WorkerHost {
       await this.dispatch
         .cerrarTurnosSinUbicacion()
         .catch((error: unknown) => this.logger.warn({ err: error }, 'Falló el cierre de turnos sin ubicación'));
+      await this.dispatch
+        .liberarConductoresSinCarrera()
+        .catch((error: unknown) => this.logger.warn({ err: error }, 'Falló la liberación de conductores sin carrera'));
       return;
     }
 

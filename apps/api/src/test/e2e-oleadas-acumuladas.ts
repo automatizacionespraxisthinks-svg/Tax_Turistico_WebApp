@@ -177,6 +177,12 @@ async function main(): Promise<void> {
           { wave: 2, radiusKm: 2, candidates: 5, timeoutSeconds: 15 },
           { wave: 3, radiusKm: 3, candidates: 5, timeoutSeconds: 15 },
         ],
+        // Las mismas para las veredas: el caso no depende de la zona.
+        rondasRurales: [
+          { wave: 1, radiusKm: 1, candidates: 5, timeoutSeconds: 15 },
+          { wave: 2, radiusKm: 2, candidates: 5, timeoutSeconds: 15 },
+          { wave: 3, radiusKm: 3, candidates: 5, timeoutSeconds: 15 },
+        ],
         lejanos: { candidatos: 3, hastaKm: 40, margenKm: 1 },
         posicionMaximaMin: 30,
       },
@@ -209,6 +215,12 @@ async function main(): Promise<void> {
       oficina: true,
       body: {
         rondas: [
+          { wave: 1, radiusKm: 1, candidates: 1, timeoutSeconds: 15 },
+          { wave: 2, radiusKm: 2, candidates: 1, timeoutSeconds: 15 },
+          { wave: 3, radiusKm: 3, candidates: 1, timeoutSeconds: 15 },
+        ],
+        // Las mismas para las veredas: el caso no depende de la zona.
+        rondasRurales: [
           { wave: 1, radiusKm: 1, candidates: 1, timeoutSeconds: 15 },
           { wave: 2, radiusKm: 2, candidates: 1, timeoutSeconds: 15 },
           { wave: 3, radiusKm: 3, candidates: 1, timeoutSeconds: 15 },

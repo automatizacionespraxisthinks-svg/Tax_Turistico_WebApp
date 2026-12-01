@@ -124,12 +124,13 @@ async function main(): Promise<void> {
     });
     assert(shift.status < 400, `conductor ${driver.code} abre turno`, shift);
 
-    // Todos a pocos metros del centro, dentro del radio de la oleada 1.
+    // Todos a pocos metros del centro, dentro del radio de la oleada 1
+    // (0,2 km desde el 01/12/2026: ±0,0008° son 125 m como mucho).
     const position = await call('/v1/driver/position', {
       method: 'POST',
       token,
       body: {
-        point: { lat: CENTRO.lat + Math.random() * 0.002, lng: CENTRO.lng + Math.random() * 0.002 },
+        point: { lat: CENTRO.lat + Math.random() * 0.0008, lng: CENTRO.lng + Math.random() * 0.0008 },
       },
     });
     assert(position.status < 400, `conductor ${driver.code} reporta posición`, position);

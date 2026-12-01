@@ -369,9 +369,9 @@ export interface RideStatusEntry {
 /**
  * Las tres rondas por cercanía, y una cuarta que ya no mira el tope de
  * distancia: «los más cercanos que haya» (26/11/2026). Sale cuando en las
- * tres rondas no hubo NADIE a quien avisar —ningún taxi a 3 km, lo normal en
- * una vereda—. No sale si hubo a quién avisar y nadie aceptó: ahí la carrera
- * se relanza cerca.
+ * tres rondas no hubo NADIE a quien avisar —ningún taxi dentro de la última
+ * ronda—. No sale si hubo a quién avisar y nadie aceptó: ahí la carrera se
+ * relanza cerca.
  *
  * Hasta el 26/11/2026 la cuarta era una ronda «a todos» de prueba
  * (`OLEADA_FINAL_A_TODOS`). Se quitó: era la que hacía cruzar la ciudad, y
@@ -389,30 +389,35 @@ export const OLEADA_A_TODOS = 4 as const;
  * unos pocos (decisión de Tax Turístico): así todos los que están cerca quedan en
  * las mismas condiciones y se la lleva el primero que acepta. Si nadie la
  * toma, el rango se amplía y se avisa a los que entran en el nuevo, y así
- * hasta 3 km. `candidates` es solo un tope de seguridad por ronda: con
+ * hasta la tercera. `candidates` es solo un tope de seguridad por ronda: con
  * `TODOS_EN_EL_RANGO` no recorta a nadie. Son solo el punto de partida: las
  * vigentes se guardan en la base (`AjustesDespacho`) y se cambian en el panel.
+ *
+ * Distancias oficiales de Tax Turístico desde el 01/12/2026: 0,2, 0,5 y 1 km
+ * (eran 1, 2 y 3 km). La distancia es en línea recta (la de Redis GEOSEARCH,
+ * haversine), no por carretera, y el borde cuenta: un taxi a exactamente
+ * 200 m entra en la primera ronda. Los tiempos de espera no cambiaron.
  */
 export const TODOS_EN_EL_RANGO = 200;
 export const RONDAS_DE_DESPACHO: (WaveConfig & { wave: 1 | 2 | 3 })[] = [
-  { wave: 1, radiusKm: 1, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 25 },
-  { wave: 2, radiusKm: 2, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 30 },
-  { wave: 3, radiusKm: 3, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 40 },
+  { wave: 1, radiusKm: 0.2, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 25 },
+  { wave: 2, radiusKm: 0.5, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 30 },
+  { wave: 3, radiusKm: 1, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 40 },
 ];
 
 /**
  * Las rondas para las carreras rurales (30/11/2026, Tax Turístico).
  *
- * Paipa es casi todo veredas: con 1, 2 y 3 km una carrera en una vereda no
- * encuentra a nadie en las tres rondas y salta directo a «los más cercanos».
- * Los rangos y los tiempos son los que usaban antes las zonas rurales de Tax
- * Turístico (5, 10 y 20 km; 70, 90 y 120 s): más tiempo para contestar,
+ * Distancias oficiales desde el 01/12/2026: 0,5, 1 y 3 km (eran 5, 10 y
+ * 20 km). Si en las tres no hay nadie, la cuarta ronda («los más cercanos»)
+ * busca hasta `lejanos.hastaKm` (40 km). Los tiempos siguen siendo los de las
+ * zonas rurales de Tax Turístico (70, 90 y 120 s): más tiempo para contestar,
  * porque el taxi tarda más en llegar.
  */
 export const RONDAS_RURALES_DE_DESPACHO: (WaveConfig & { wave: 1 | 2 | 3 })[] = [
-  { wave: 1, radiusKm: 5, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 70 },
-  { wave: 2, radiusKm: 10, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 90 },
-  { wave: 3, radiusKm: 20, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 120 },
+  { wave: 1, radiusKm: 0.5, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 70 },
+  { wave: 2, radiusKm: 1, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 90 },
+  { wave: 3, radiusKm: 3, candidates: TODOS_EN_EL_RANGO, timeoutSeconds: 120 },
 ];
 
 /**

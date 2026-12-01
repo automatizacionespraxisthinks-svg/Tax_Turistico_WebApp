@@ -285,8 +285,11 @@ Tres cosas que se equivocan siempre:
   el municipio de Paipa: lo que decide si un punto tiene servicio es el
   límite municipal, no las zonas. Tres rondas avisan a **todos** los taxis
   disponibles dentro de su radio y se la lleva el primero que acepta:
-  - casco urbano: 1 km (25 s), luego 2 km (30 s) y luego 3 km (40 s);
-  - veredas: 5 km (70 s), luego 10 km (90 s) y luego 20 km (120 s).
+  - casco urbano: 0,2 km (25 s), luego 0,5 km (30 s) y luego 1 km (40 s);
+  - veredas: 0,5 km (70 s), luego 1 km (90 s) y luego 3 km (120 s).
+
+  Son las distancias oficiales desde el 01/12/2026, en línea recta. Un
+  taxi justo en el borde (por ejemplo a 200 m exactos) entra en esa ronda.
 
   Si en las tres no hubo ningún taxi a quien avisar —una vereda, la
   madrugada—, se avisa a los más cercanos que haya (hasta 3, a una distancia

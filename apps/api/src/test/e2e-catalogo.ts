@@ -100,6 +100,12 @@ async function main() {
      * (26/11/2026). Antes cada zona tenía sus oleadas.
      */
     const antes = await llamar('/v1/admin/dispatch', { panel: true });
+    // Desde el 30/11/2026 los ajustes llevan también las rondas rurales.
+    const RURALES = [
+      { wave: 1, radiusKm: 0.5, candidates: 200, timeoutSeconds: 70 },
+      { wave: 2, radiusKm: 1, candidates: 200, timeoutSeconds: 90 },
+      { wave: 3, radiusKm: 3, candidates: 200, timeoutSeconds: 120 },
+    ];
     assert(antes.status === 200 && Array.isArray(antes.body.rondas) && antes.body.rondas.length === 3, `los ajustes del despacho se leen (${antes.status})`, antes.body);
     const mal = await llamar('/v1/admin/dispatch', {
       method: 'PATCH',
@@ -110,6 +116,7 @@ async function main() {
           { wave: 2, radiusKm: 1, candidates: 200, timeoutSeconds: 30 },
           { wave: 3, radiusKm: 3, candidates: 200, timeoutSeconds: 40 },
         ],
+        rondasRurales: RURALES,
         lejanos: { candidatos: 3, hastaKm: 40, margenKm: 1 },
         posicionMaximaMin: 30,
       },
@@ -124,6 +131,7 @@ async function main() {
           { wave: 2, radiusKm: 1.5, candidates: 200, timeoutSeconds: 30 },
           { wave: 3, radiusKm: 3, candidates: 200, timeoutSeconds: 40 },
         ],
+        rondasRurales: RURALES,
         lejanos: { candidatos: 2, hastaKm: 25, margenKm: 2 },
         posicionMaximaMin: 45,
       },

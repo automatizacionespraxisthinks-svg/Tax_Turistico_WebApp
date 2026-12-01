@@ -225,10 +225,16 @@ export function watchPosition(options: {
       { enableHighAccuracy: true, maximumAge: 5_000, timeout: 15_000 },
     );
 
-    // El latido: si en dos cadencias no salió nada, se pide una lectura nueva.
+    /*
+     * El latido: si en una cadencia no salió nada, se pide una lectura nueva.
+     * Se revisa cada segundo (01/12/2026): antes cada 5 s y tras dos
+     * cadencias, así que con el taxi parqueado —el navegador casi no entrega
+     * lecturas si no hay movimiento— salía una posición cada 5 s y no cada 2,
+     * que es la regla. Mientras hay una lectura pedida no se pide otra.
+     */
     latido = window.setInterval(() => {
-      if (Date.now() - lastSentAt >= 2 * intervalMs()) pedirLectura();
-    }, 5_000);
+      if (Date.now() - lastSentAt >= intervalMs()) pedirLectura();
+    }, 1_000);
   } else {
     options.onError?.('Este dispositivo no tiene ubicación.');
   }

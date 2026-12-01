@@ -138,10 +138,12 @@ class MotorDeTurno(private val anfitrion: AnfitrionDeTurno) : OyenteTiempoReal {
      * revive con la app cerrada, el permiso «mientras se usa la app» puede
      * dejar de entregar lecturas sin que nada falle. El socket sigue, el
      * conductor cree que está en turno y la oficina lo ve quieto. Si pasan dos
-     * minutos sin una sola lectura (fuera de la pausa), se le avisa una vez.
+     * minutos sin una sola lectura, se le avisa una vez. También en pausa
+     * (01/12/2026): ahora lee al mismo ritmo, y en pausa también se le cierra
+     * el turno a los 20 minutos sin ubicación.
      */
     private fun vigilarGps() {
-        if (!activo || avisoSinGps || modoActual == ModoGps.PAUSA) return
+        if (!activo || avisoSinGps) return
         val desde = maxOf(ultimaLecturaEn, iniciadoEn)
         if (ahoraMs() - desde < SIN_GPS_MS) return
         avisoSinGps = true
@@ -172,7 +174,7 @@ class MotorDeTurno(private val anfitrion: AnfitrionDeTurno) : OyenteTiempoReal {
         // En pausa se lee cada 30 s a propósito, y la primera lectura tras
         // cambiar de modo llega cuando llega: ninguna de las dos es un
         // «hueco de GPS» que haya que anotar.
-        val contarHueco = modoActual != ModoGps.PAUSA && lecturasEnModo > 0
+        val contarHueco = lecturasEnModo > 0
         lecturasEnModo += 1
         ultimaLecturaEn = ahoraMs()
 
@@ -210,13 +212,10 @@ class MotorDeTurno(private val anfitrion: AnfitrionDeTurno) : OyenteTiempoReal {
         }
 
         val rideId = Sesion.carreraEnCurso
-        val cadencia = when {
-            rideId != null -> cadenciaCarrera * 1000L
-            // En pausa basta una posición cada 30 s. Android ya lee a ese
-            // ritmo; el iPhone lee más seguido y aquí se le pone el tope.
-            modoActual == ModoGps.PAUSA -> PAUSA_MS
-            else -> cadenciaEspera * 1000L
-        }
+        // En pausa, la misma cadencia que esperando (01/12/2026): la regla de
+        // Tax Turístico es una posición cada 2 s con el turno abierto, también
+        // en pausa. Antes era una cada 30 s y la oficina lo veía a saltos.
+        val cadencia = if (rideId != null) cadenciaCarrera * 1000L else cadenciaEspera * 1000L
         // Con holgura: la lectura llega al mismo ritmo que el envío, y una
         // que se adelante unos milisegundos no puede saltarse su turno
         // (el taxi se movería a saltos del doble en el mapa).
@@ -253,8 +252,8 @@ class MotorDeTurno(private val anfitrion: AnfitrionDeTurno) : OyenteTiempoReal {
      *    y el «Llegué» necesitan el punto fino;
      *  - esperando, alta precisión pero al ritmo de la cadencia de envío:
      *    leer cada segundo para mandar cada dos no aporta;
-     *  - en pausa no se le ofrece nada, así que basta una precisión media cada
-     *    30 s para que la oficina lo vea en el mapa.
+     *  - en pausa no se le ofrece nada: precisión media, pero al mismo ritmo
+     *    de envío que esperando (01/12/2026; antes cada 30 s).
      */
     private fun configurarGps(modo: ModoGps, forzar: Boolean = false) {
         // Nunca después de detener: dejaría el GPS encendido sin turno.
@@ -263,7 +262,7 @@ class MotorDeTurno(private val anfitrion: AnfitrionDeTurno) : OyenteTiempoReal {
         val intervaloMs = when (modo) {
             ModoGps.CARRERA -> 1_000L
             ModoGps.ESPERA -> (cadenciaEspera * 1000L).coerceAtLeast(1_000L)
-            ModoGps.PAUSA -> PAUSA_MS
+            ModoGps.PAUSA -> (cadenciaEspera * 1000L).coerceAtLeast(1_000L)
         }
         if (!anfitrion.gps.configurar(modo, intervaloMs)) {
             Diagnostico.evento("Sin permiso de ubicación: no se envía el GPS")
@@ -382,7 +381,6 @@ class MotorDeTurno(private val anfitrion: AnfitrionDeTurno) : OyenteTiempoReal {
     companion object {
         private const val HOLGURA_ENVIO_MS = 400L
         private const val SIN_GPS_MS = 120_000L
-        private const val PAUSA_MS = 30_000L
 
         /** Más imprecisa que esto, la lectura es de antenas o wifi, no de GPS. */
         private const val PRECISION_MAXIMA_M = 100f
