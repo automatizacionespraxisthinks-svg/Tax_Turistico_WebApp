@@ -35,6 +35,25 @@ object Prefs {
         get() = plataforma.leer("codigo")
         set(value) = plataforma.guardar("codigo", value)
 
+    /**
+     * Si alguna vez tuvo todos los permisos (01/12/2026). Decide cómo se
+     * presenta la pantalla de permisos: «Antes de empezar» la primera vez,
+     * «Falta activar…» si después se apagó algo.
+     */
+    var permisosCompletos: Boolean
+        get() = plataforma.leer("permisosCompletos") == "1"
+        set(value) = plataforma.guardar("permisosCompletos", if (value) "1" else null)
+
+    /**
+     * El turno lo puso en pausa la app porque faltaba un permiso, no el
+     * conductor (01/12/2026). En disco: quitar un permiso en Android mata el
+     * proceso, y al volver hay que saber que la pausa fue nuestra para
+     * reanudarla sola.
+     */
+    var pausadoPorPermisos: Boolean
+        get() = plataforma.leer("pausadoPorPermisos") == "1"
+        set(value) = plataforma.guardar("pausadoPorPermisos", if (value) "1" else null)
+
     /** La placa del último turno: se ofrece al abrir el siguiente. */
     var placa: String?
         get() = plataforma.leer("placa")
@@ -74,5 +93,6 @@ object Prefs {
         plataforma.guardar("conductor", null)
         plataforma.guardar("codigo", null)
         plataforma.guardar("ultimoEstado", null)
+        plataforma.guardar("pausadoPorPermisos", null)
     }
 }

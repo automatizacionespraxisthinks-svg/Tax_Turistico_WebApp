@@ -275,6 +275,7 @@ export class FleetService {
         await tx.insert(driverShifts).values({ id: shiftId, driverId, vehicleId: vehicle.id, fueraDeListado });
         await tx.update(drivers).set({ status: 'AVAILABLE' }).where(eq(drivers.id, driverId));
       });
+      this.realtime.conductorCambio(driverId);
     } catch (error) {
       if (isUniqueViolation(error)) {
         throw new AppError('DRIVER_BUSY', 'Ya hay un turno abierto para este conductor o vehículo');
@@ -787,6 +788,8 @@ export class FleetService {
 
     // Fuera de turno no se guarda posición: se borra la que hubiera (§9.2).
     await this.olvidarPosicion(driverId);
+    // Después de borrar la posición: el panel que recarga ya no la ve.
+    this.realtime.conductorCambio(driverId);
     return true;
   }
 
@@ -865,7 +868,10 @@ export class FleetService {
       .where(and(eq(drivers.id, driverId), eq(drivers.status, desde)))
       .returning({ id: drivers.id });
 
-    if (cambiadas.length > 0) return;
+    if (cambiadas.length > 0) {
+      this.realtime.conductorCambio(driverId);
+      return;
+    }
 
     /*
      * No cambió nada. Puede ser que ya estuviera en el estado pedido —dos
@@ -1338,6 +1344,7 @@ export class FleetService {
 
   async setStatus(driverId: string, status: 'AVAILABLE' | 'ON_RIDE' | 'PAUSED'): Promise<void> {
     await this.db.update(drivers).set({ status }).where(eq(drivers.id, driverId));
+    this.realtime.conductorCambio(driverId);
   }
 }
 

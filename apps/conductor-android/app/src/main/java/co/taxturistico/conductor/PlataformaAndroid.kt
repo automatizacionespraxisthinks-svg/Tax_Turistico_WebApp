@@ -154,18 +154,27 @@ class PlataformaAndroid(private val app: Context) : Plataforma {
             // Sin «arreglar», el botón pide el permiso; si Android ya no
             // muestra el diálogo (dos negativas), `rememberPedirPermisos` abre
             // los ajustes de la app.
-            Requisito("Ubicación", tienePermisoDeUbicacion(), detalle = "Para ofrecerte las carreras que te quedan cerca."),
+            Requisito(
+                "Ubicación", tienePermisoDeUbicacion(),
+                detalle = "Para ofrecerte las carreras que te quedan cerca.",
+                accion = "Permitir ubicación", enTurno = true,
+            ),
             Requisito(
                 "Ubicación todo el tiempo", tieneUbicacionSiempre(),
-                detalle = "Elige «Permitir todo el tiempo»: así el GPS sigue con la app cerrada.",
+                detalle = "En la pantalla que se abre, elige «Permitir todo el tiempo». Sin esto, con la pantalla apagada el GPS se corta y se te cierra el turno.",
+                accion = "Elegir «Todo el tiempo»", enTurno = true,
             ),
-            Requisito("GPS encendido", gps, detalle = "Enciende la ubicación del teléfono.", accion = "Encender") {
+            Requisito(
+                "GPS encendido", gps,
+                detalle = "El GPS del teléfono está apagado.", accion = "Encender GPS", enTurno = true,
+            ) {
                 abrirAjuste(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
             },
             Requisito(
                 "Notificaciones",
                 NotificationManagerCompat.from(app).areNotificationsEnabled() && canalOfertas,
-                detalle = "Para que las ofertas suenen y se vean.",
+                detalle = "Para que te lleguen las ofertas de carrera.",
+                accion = "Permitir notificaciones", enTurno = true,
             ) {
                 abrirAjuste(
                     Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
@@ -177,7 +186,7 @@ class PlataformaAndroid(private val app: Context) : Plataforma {
             // no se oye aunque el timbre esté alto.
             Requisito(
                 "Volumen de alarma", volumenAlarma,
-                detalle = "Las ofertas suenan por la alarma: está en silencio.", accion = "Subir",
+                detalle = "Las ofertas suenan por la alarma y está en silencio: no las oirías.", accion = "Subir el volumen",
             ) {
                 runCatching {
                     val audio = app.getSystemService(AudioManager::class.java)
@@ -190,18 +199,25 @@ class PlataformaAndroid(private val app: Context) : Plataforma {
             },
             Requisito(
                 "Ofertas a pantalla completa", pantallaCompleta,
-                detalle = "La oferta aparece aunque el teléfono esté bloqueado.",
+                detalle = "La oferta se abre aunque el teléfono esté bloqueado.",
+                accion = "Permitir pantalla completa",
             ) {
                 if (Build.VERSION.SDK_INT >= 34) {
-                    abrirAjuste(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, paquete))
+                    abrirAjuste(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, paquete), respaldo = ajustesDeLaApp)
                 }
             },
             Requisito(
                 "Sin límite de batería", bateria,
-                detalle = "Para que Android no cierre la app durante el turno.",
+                detalle = "Si no, el teléfono cierra la app para ahorrar batería.",
+                accion = "Quitar el límite",
             ) {
                 @SuppressLint("BatteryLife")
-                abrirAjuste(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, paquete))
+                // Algunos teléfonos no tienen esa pantalla: la lista general de
+                // batería, para que el paso obligatorio nunca quede sin salida.
+                abrirAjuste(
+                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, paquete),
+                    respaldo = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                )
             },
         )
     }

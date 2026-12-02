@@ -47,6 +47,8 @@ export interface SocketHandlers {
   onRideChanged: (event: RideChangedEvent) => void;
   onRideWave: (event: RideWaveEvent) => void;
   onDriverMoved: (event: DriverMovedEvent) => void;
+  /** Un conductor cambió de estado (turno, pausa, carrera): hay que pedir la flota otra vez. */
+  onDriverChanged: (event: { driverId: string }) => void;
   onAlert: (alert: OfficeAlert) => void;
   onConnectionChange: (connected: boolean) => void;
 }
@@ -74,6 +76,7 @@ export function connectOfficeSocket(handlers: SocketHandlers): () => void {
   socket.on('ride:changed', handlers.onRideChanged);
   socket.on('ride:wave', handlers.onRideWave);
   socket.on('driver:moved', handlers.onDriverMoved);
+  socket.on('driver:changed', handlers.onDriverChanged);
   socket.on('alert', handlers.onAlert);
 
   return () => {

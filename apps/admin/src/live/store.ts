@@ -135,8 +135,23 @@ async function loadRides(): Promise<void> {
   });
 }
 
+/** Una recarga de la flota ya pedida por `driver:changed`, para agrupar ráfagas. */
+let flotaPendiente: number | undefined;
+
+/**
+ * Cada pedido de la flota lleva su número: si dos van a la vez (el aviso en
+ * vivo y la consulta de cada 15 s), una respuesta más vieja que la última ya
+ * mostrada no la pisa. Solo se descarta lo más viejo: con avisos seguidos,
+ * cada respuesta que llega se sigue mostrando y la lista nunca se congela.
+ */
+let pedidoDeFlota = 0;
+let flotaMostrada = 0;
+
 async function loadDrivers(): Promise<void> {
+  const mio = ++pedidoDeFlota;
   const rows = await api.get<ApiDriver[]>('/v1/admin/drivers');
+  if (mio < flotaMostrada) return;
+  flotaMostrada = mio;
   emit({ drivers: rows.map(toDriver) });
 }
 
@@ -397,6 +412,16 @@ export function startLive(): () => void {
       if (conDetalle.has(rideId)) void loadRideDetail(rideId).catch(reportError);
     },
 
+    // Al instante (02/12/2026): pausa, turno o carrera de un conductor. Si
+    // llegan varios seguidos se pide la flota una sola vez.
+    onDriverChanged: () => {
+      if (flotaPendiente !== undefined) return;
+      flotaPendiente = window.setTimeout(() => {
+        flotaPendiente = undefined;
+        void loadDrivers().catch(() => undefined);
+      }, 300);
+    },
+
     onDriverMoved: (event) => {
       encolarMovimiento(event.driverId, { lat: event.lat, lng: event.lng });
     },
@@ -408,7 +433,25 @@ export function startLive(): () => void {
         alert.kind === 'line_up'
           ? state.alerts.filter((a) => !(a.kind === 'line_down' && a.lineId === alert.lineId))
           : state.alerts;
-      emit({ alerts: [recibida, ...vigentes].slice(0, 5) });
+      /*
+       * Tope de 5 por grupo (01/12/2026): los que se cierran solos (sin
+       * ubicación, línea recuperada) llegan de a muchos y antes podían sacar
+       * de la lista un aviso que pide actuar, como un conductor que canceló.
+       */
+      // Tres grupos con su propio tope: los que se cierran solos, los que
+      // tienen su letrero aparte (línea caída, carrera sin conductor) y los
+      // que se muestran sueltos y piden actuar (conductor que canceló…).
+      const grupo = (a: { kind: string }) =>
+        a.kind === 'driver_no_gps' || a.kind === 'line_up'
+          ? 'efimera'
+          : a.kind === 'line_down' || a.kind === 'no_driver'
+            ? 'con-letrero'
+            : 'suelta';
+      const todas = [recibida, ...vigentes];
+      const quedan = new Set(
+        (['efimera', 'con-letrero', 'suelta'] as const).flatMap((g) => todas.filter((a) => grupo(a) === g).slice(0, 5)),
+      );
+      emit({ alerts: todas.filter((a) => quedan.has(a)) });
       // Suena lo que necesita a alguien ya: una línea que dejó de atender, una
       // carrera que se quedó sin conductor o una que el conductor canceló.
       if (alert.kind === 'line_down' || alert.kind === 'no_driver' || alert.kind === 'driver_cancelled') sonarAlarma();
@@ -416,8 +459,8 @@ export function startLive(): () => void {
     },
   });
 
-  // Red de seguridad: el estado de los conductores cambia sin que llegue un
-  // `ride:changed` (abrir turno, pausa), y una posición puede perderse.
+  // Red de seguridad: si se pierde un `driver:changed` (panel reconectando)
+  // o una posición, esto lo recoge igual.
   const driversPoll = window.setInterval(() => {
     void loadDrivers().catch(() => undefined);
   }, 15_000);
@@ -435,6 +478,8 @@ export function startLive(): () => void {
     disconnect();
     olvidarMovimientos();
     window.clearInterval(driversPoll);
+    window.clearTimeout(flotaPendiente);
+    flotaPendiente = undefined;
     window.clearInterval(wahaPoll);
     window.clearInterval(ticker);
     started = false;

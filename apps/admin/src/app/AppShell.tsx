@@ -246,8 +246,17 @@ const TONO_AVISO: Record<AlertaRecibida['kind'], StatusTone> = {
   driver_cancelled: 'critical',
 };
 
-/** Una línea que vuelve se anuncia y el aviso se cierra solo. */
-const CIERRE_LINEA_RECUPERADA_MS = 15_000;
+/**
+ * Avisos que se cierran solos. Una línea que vuelve se anuncia y ya. Los
+ * conductores sin ubicación (01/12/2026) llegan de a muchos y llenaban la
+ * pantalla: se ven 3 s; el turno se cierra igual sin que nadie haga nada.
+ * Los demás (conductor que canceló, outbox atascado) se quedan hasta que
+ * alguien los cierre, porque piden que la oficina actúe.
+ */
+const CIERRE_AUTOMATICO_MS: Partial<Record<AlertaRecibida['kind'], number>> = {
+  line_up: 15_000,
+  driver_no_gps: 3_000,
+};
 
 /**
  * Los avisos del servidor que no tienen ya su propio letrero. La caída de una
@@ -260,14 +269,13 @@ function AvisosSueltos() {
   const visibles = alerts.filter((a) => a.kind !== 'line_down' && a.kind !== 'no_driver');
 
   useEffect(() => {
-    const temporizadores = alerts
-      .filter((a) => a.kind === 'line_up')
-      .map((a) =>
-        window.setTimeout(
-          () => actions.dismissAlert(a.id),
-          Math.max(0, CIERRE_LINEA_RECUPERADA_MS - (Date.now() - a.at)),
-        ),
-      );
+    const temporizadores = alerts.flatMap((a) => {
+      const duracion = CIERRE_AUTOMATICO_MS[a.kind];
+      if (duracion === undefined) return [];
+      return [
+        window.setTimeout(() => actions.dismissAlert(a.id), Math.max(0, duracion - (Date.now() - a.at))),
+      ];
+    });
     return () => temporizadores.forEach((t) => window.clearTimeout(t));
   }, [alerts]);
 

@@ -158,12 +158,12 @@ class PlataformaIos(
             // Si ya dijo que no, iOS no vuelve a preguntar: hay que ir a Ajustes.
             Requisito(
                 "Ubicación", ubicacion,
-                detalle = "Para ofrecerte las carreras que te quedan cerca.",
+                detalle = "Para ofrecerte las carreras que te quedan cerca.", enTurno = true,
                 arreglar = if (TurnoIos.gpsIos.negado()) ::abrirAjustes else null,
             ),
             Requisito(
                 "Notificaciones", avisosPermitidos,
-                detalle = "Para que las ofertas suenen y se vean.",
+                detalle = "Para que las ofertas suenen y se vean.", enTurno = true,
                 arreglar = if (avisosNegados) ::abrirAjustes else null,
             ),
         )

@@ -265,6 +265,15 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     this.server?.to('office').emit('driver:moved', { driverId, lat, lng });
   }
 
+  /**
+   * Cambió el estado de un conductor (02/12/2026): abrió o cerró turno, se
+   * puso en pausa o volvió, tomó una carrera o quedó libre. El panel vuelve
+   * a pedir la flota al recibirlo; antes lo veía hasta 15 s después.
+   */
+  conductorCambio(driverId: string): void {
+    this.server?.to('office').emit('driver:changed', { driverId });
+  }
+
   /** Alerta sonora en el panel: algo necesita a una persona ya (§5.2, §10.4). */
   alertOffice(alert: OfficeAlert): void {
     this.server?.to('office').emit('alert', alert);

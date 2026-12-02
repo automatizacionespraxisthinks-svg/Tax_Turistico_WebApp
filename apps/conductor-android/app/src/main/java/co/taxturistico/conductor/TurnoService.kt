@@ -172,6 +172,12 @@ class TurnoService : Service(), AnfitrionDeTurno {
         // sabía que había dejado de recibir ofertas.
         Diagnostico.turnoTerminado()
         Avisos.turnoInterrumpido()
+        // Si no arrancó porque le quitaron un permiso (01/12/2026), el turno
+        // se pone en pausa ya: sin GPS la oficina le seguiría ofreciendo
+        // carreras donde estaba. Al darlo de nuevo, la app lo reanuda.
+        runCatching {
+            Permisos.aplicarEnTurno(Sesion.flujo.value.fase, Permisos.faltantes().filter { it.enTurno }, sinEsperar = true)
+        }
         stopSelf()
         false
     }

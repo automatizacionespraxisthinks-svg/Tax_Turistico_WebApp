@@ -737,6 +737,8 @@ export class FleetAdminService {
 
     // Fuera de la transacción: avisos a los sockets y limpieza de Redis.
     for (const { rideId } of resultado.retiradas) this.realtime.retirarOfertaDe(driverId, rideId);
+    // Los demás paneles de oficina lo ven salir de la flota al instante.
+    this.realtime.conductorCambio(driverId);
     for (const { id } of resultado.dispositivos) {
       await this.realtime.cerrarSesionDe(driverId, id, 'La oficina dio de baja tu cuenta. Para cualquier duda, llama a la oficina.');
     }

@@ -107,9 +107,44 @@ private fun Raiz() {
         }
     }
 
+    // Permisos obligatorios (01/12/2026): ver `Permisos.kt`.
+    val (requisitos, revisarRequisitos) = rememberRequisitos()
+    val pedirPermisos = rememberPedirPermisos { revisarRequisitos() }
+    val pendientes = requisitos.value.filterNot { it.listo }
+    LaunchedEffect(pendientes.isEmpty()) {
+        if (pendientes.isEmpty() && requisitos.value.isNotEmpty()) Prefs.permisosCompletos = true
+    }
+    // También desde aquí: quitar un permiso mata la app y el turno no vuelve
+    // a arrancar sin él, así que el motor no está para pausar.
+    LaunchedEffect(requisitos.value, sesion.fase) {
+        Permisos.aplicarEnTurno(sesion.fase, pendientes.filter { it.enTurno })
+    }
+    val bloquea = pendientes.isNotEmpty() &&
+        (sesion.fase == Fase.FUERA_DE_TURNO || sesion.fase == Fase.DISPONIBLE || sesion.fase == Fase.PAUSA)
+
     Column(Modifier.fillMaxSize().background(Marca.fondo)) {
         Cabecera(sesion, diag.turnoDesde != null)
+        // Los letreros van también sobre la pantalla de permisos: una versión
+        // obligatoria o un documento vencido no pueden quedar escondidos.
         Letreros(sesion, versionNueva)
+        if (bloquea) {
+            PantallaPermisos(requisitos.value, sesion.fase, alPedirPermisos = pedirPermisos)
+            return@Column
+        }
+        // En carrera no se tapa la pantalla: el letrero pide arreglarlo.
+        if (sesion.fase == Fase.CARRERA || sesion.fase == Fase.RESUMEN) {
+            pendientes.firstOrNull { it.enTurno }?.let { falta ->
+                Box(Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp)) {
+                    Letrero(
+                        Tono.CRITICO,
+                        titulo = Permisos.titulo(falta),
+                        texto = "La oficina no ve dónde estás. Arréglalo apenas puedas.",
+                        accion = falta.accion,
+                        alPulsar = falta.arreglar ?: pedirPermisos,
+                    )
+                }
+            }
+        }
         when (sesion.fase) {
             Fase.ACCESO -> PantallaAcceso(sesion)
             Fase.FUERA_DE_TURNO -> PantallaFueraDeTurno(sesion, alAbrir = {

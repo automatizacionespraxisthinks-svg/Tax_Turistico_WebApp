@@ -24,6 +24,10 @@ import {
 import { disablePush, enablePush, pushSupport, type PushState } from './api/push';
 import { vigilarActualizaciones } from './api/actualizacion';
 import { prepararSonido } from './api/sonido';
+import { esIOS, instalada } from './api/instalacion';
+import { PantallaPermisos, usePermisos } from './components/Permisos';
+import { REINTENTO_MS, decidirPausa, type FaseDeTurno } from './api/pausa-por-permisos';
+import { guardarMarcaDePausa, leerMarcaDePausa } from './api/permisos';
 import {
   borrarUltimoEstado,
   estadoInicial,
@@ -625,6 +629,90 @@ export function App() {
     [restore],
   );
 
+  /*
+   * Permisos obligatorios (01/12/2026): ver `api/permisos.ts`. Fuera de
+   * turno y en turno esperando, si falta algo se tapa la pantalla hasta que
+   * esté. En iPhone desde Safari ni siquiera se entra: primero se instala,
+   * porque la app instalada tiene su propio almacenamiento y habría que
+   * escribir el código otra vez.
+   */
+  const conPuerta = session.phase === 'off_shift' || session.phase === 'available' || session.phase === 'paused';
+  const iosSinInstalar = esIOS() && !instalada();
+  const { requisitos, revisar: revisarPermisos } = usePermisos({
+    // También en el resumen de la carrera: ahí no se tapa la pantalla, pero
+    // si falta el GPS el turno se pausa (para la oficina ya está disponible).
+    activo: conPuerta || session.phase === 'summary' || (session.phase === 'login' && iosSinInstalar),
+    enTurno: session.phase === 'available' || session.phase === 'paused' || session.phase === 'summary',
+    soloInstalar: session.phase === 'login',
+  });
+  const permisosPendientes = requisitos?.filter((r) => !r.listo) ?? [];
+
+  /*
+   * En turno, si se apaga algo de lo que hace llegar las carreras, el turno
+   * se pone en pausa (con el GPS apagado la oficina seguiría ofreciéndole
+   * carreras donde estaba hace un rato) y, al arreglarlo, vuelve solo a
+   * disponible. Solo si la pausa la puso la app: la del conductor se respeta.
+   */
+  /*
+   * La marca vive también en el teléfono: el iPhone recarga la app a
+   * menudo, y sin ella una pausa puesta por la app quedaba, al recargar,
+   * como si la hubiera tomado el conductor.
+   */
+  const pausadoPorPermisos = useRef(leerMarcaDePausa());
+  const marcarPausa = (valor: boolean) => {
+    pausadoPorPermisos.current = valor;
+    guardarMarcaDePausa(valor);
+  };
+  const llamandoPorPermisos = useRef(false);
+  const pausaSinConfirmar = useRef(false);
+  const esperarPermisosHasta = useRef(0);
+  // Al dar el permiso de avisos desde la pantalla de permisos, el letrero de avisos del turno se entera.
+  useEffect(() => {
+    if (requisitos) setPush(pushSupport());
+  }, [requisitos]);
+  useEffect(() => {
+    const fase = session.phase as FaseDeTurno;
+    if (!requisitos && fase !== 'off_shift' && fase !== 'login') return;
+    const accion = decidirPausa({
+      fase,
+      falta: requisitos?.some((r) => r.enTurno && !r.listo) ?? false,
+      pausadoPorNosotros: pausadoPorPermisos.current,
+      ocupado: llamandoPorPermisos.current || Date.now() < esperarPermisosHasta.current,
+      pausaSinConfirmar: pausaSinConfirmar.current,
+    });
+    if (accion === 'olvidar') {
+      marcarPausa(false);
+      pausaSinConfirmar.current = false;
+      return;
+    }
+    if (accion !== 'pausar' && accion !== 'reanudar') return;
+    const pausar = accion === 'pausar';
+    // La marca se pone antes de pedir la pausa y solo se quita cuando la API
+    // confirma la reanudación (ver `pausa-por-permisos.ts`).
+    if (pausar) marcarPausa(true);
+    llamandoPorPermisos.current = true;
+    void api
+      .post(pausar ? '/v1/driver/shift/pause' : '/v1/driver/shift/resume')
+      .then(() => {
+        pausaSinConfirmar.current = false;
+        if (!pausar) marcarPausa(false);
+        // Si entretanto cambió la pantalla (llegó una oferta), manda la API.
+        if (sesionViva.current.phase === fase) dispatch({ type: pausar ? 'pause' : 'resume' });
+        else void restore();
+      })
+      .catch((error: unknown) => {
+        // No llegó: se reintenta en 30 s. Si la API dijo que no (ya estaba en
+        // pausa, ya no hay turno), se pregunta el estado real.
+        esperarPermisosHasta.current = Date.now() + REINTENTO_MS;
+        if (pausar) pausaSinConfirmar.current = true;
+        if (!(error instanceof ApiError && error.isRetryable)) void restore();
+      })
+      .finally(() => {
+        llamandoPorPermisos.current = false;
+      });
+    // `marcarPausa` solo toca la marca (un ref y el almacenamiento): no hace falta como dependencia.
+  }, [requisitos, session.phase, restore]);
+
   const login = useCallback(
     async (code: string, pin: string): Promise<string | null> => {
       try {
@@ -761,7 +849,38 @@ export function App() {
    * ya abierta por debajo.
    */
   if (session.phase === 'login') {
+    // En iPhone desde Safari, mientras se revisa no se enseña el formulario:
+    // aparecía un instante antes de la pantalla de instalar.
+    if (iosSinInstalar && !requisitos) return chrome(<div className="flex-1" />);
+    if (iosSinInstalar && permisosPendientes.length > 0 && requisitos) {
+      return chrome(<PantallaPermisos requisitos={requisitos} fase="login" onRevisar={revisarPermisos} />);
+    }
     return chrome(<Acceso onSubmit={login} />);
+  }
+
+  if (conPuerta && permisosPendientes.length > 0 && requisitos) {
+    return chrome(
+      <PantallaPermisos
+        requisitos={requisitos}
+        fase={session.phase as 'off_shift' | 'available' | 'paused'}
+        onRevisar={revisarPermisos}
+        pausaDelConductor={session.phase === 'paused' && !pausadoPorPermisos.current}
+        onSalir={
+          session.phase === 'off_shift'
+            ? () =>
+                // Sin señal o con acciones sin enviar, se le dice por qué no salió.
+                void cambiarDeConductor().then((error) => {
+                  if (error) setNotice(error);
+                })
+            : () =>
+                void directo('/v1/driver/shift/close', () => {
+                  dispatch({ type: 'end_shift' });
+                  setPlacaDelTurno(undefined);
+                  void disablePush().catch(() => undefined);
+                })
+        }
+      />,
+    );
   }
 
   return chrome(

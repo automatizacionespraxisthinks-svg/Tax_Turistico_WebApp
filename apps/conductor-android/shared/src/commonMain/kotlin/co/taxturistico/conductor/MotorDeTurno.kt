@@ -79,6 +79,10 @@ class MotorDeTurno(private val anfitrion: AnfitrionDeTurno) : OyenteTiempoReal {
     private var ultimaLecturaBuena = 0L
     private var lecturasEnModo = 0
     private var avisoSinGps = false
+    /** El aviso de permisos que está puesto (título y si era en carrera), o null. */
+    private var avisoPublicado: String? = null
+    private var visitasVistas = 0
+    private var vigiaDePermisos: Job? = null
     private var modoActual: ModoGps? = null
 
     /** Segundos entre envíos, en carrera y en espera; los dicta la API (`rules.positionSeconds`). */
@@ -105,6 +109,14 @@ class MotorDeTurno(private val anfitrion: AnfitrionDeTurno) : OyenteTiempoReal {
                 if (Cola.hayDelConductor()) Cola.vaciar()
                 anfitrion.latido()
                 vigilarGps()
+            }
+        }
+        // Los permisos, cada 3 s: apagar el GPS desde la cortina no avisa a nadie.
+        avisoPublicado = null
+        vigiaDePermisos = escena.launch {
+            while (isActive) {
+                delay(3_000)
+                vigilarPermisos()
             }
         }
         // El GPS cambia de ritmo con la fase: alta precisión en carrera, a la
@@ -152,6 +164,48 @@ class MotorDeTurno(private val anfitrion: AnfitrionDeTurno) : OyenteTiempoReal {
             Avisos.SIN_GPS,
             "No llega tu ubicación",
             "La oficina no ve dónde estás. Abre Tax Turístico y revisa que el GPS esté encendido.",
+        )
+    }
+
+    /**
+     * Si se apaga algo de lo que hace llegar las carreras con el turno
+     * abierto (01/12/2026): se avisa una vez, aunque la app esté cerrada, y
+     * si estaba disponible se pone en pausa —con el GPS apagado la oficina
+     * seguiría ofreciéndole carreras donde estaba hace un rato—. Al
+     * arreglarlo, el aviso se quita y, si la pausa la puso la app, vuelve a
+     * disponible. En carrera no se pausa: ahí solo se avisa.
+     */
+    private fun vigilarPermisos() {
+        if (!activo) return
+        val faltan = Permisos.faltantes().filter { it.enTurno }
+        val fase = Sesion.flujo.value.fase
+        // La pausa y la vuelta a disponible las decide `Permisos`, igual que
+        // desde la pantalla. Aquí solo se avisa, y solo si falta desde hace rato.
+        val confirmada = Permisos.aplicarEnTurno(fase, faltan)
+        // Al abrir la app el aviso se quita (`Avisos.quitar`): si sale de ella
+        // sin arreglarlo, tiene que volver a salir. Cuenta también una visita
+        // de menos de 3 s, que esta vuelta no alcanza a ver.
+        if (Permisos.appEnPantalla || Permisos.visitas != visitasVistas) avisoPublicado = null
+        visitasVistas = Permisos.visitas
+        // Lo que debería decir el aviso ahora, o nada. Si cambia (se arregló,
+        // terminó la carrera, falta otra cosa), se quita o se cambia.
+        val enCarrera = fase == Fase.CARRERA
+        val deseado = if (confirmada) "${Permisos.titulo(faltan.first())}|$enCarrera" else null
+        if (deseado == avisoPublicado) return
+        if (deseado == null) {
+            plataforma.quitarAviso(Avisos.PERMISOS)
+            avisoPublicado = null
+            return
+        }
+        // Con la app en pantalla no se avisa: ya lo dice la pantalla de permisos.
+        if (!Permisos.avisarPorElSistema()) return
+        avisoPublicado = deseado
+        Diagnostico.evento("Con el turno abierto falta: ${faltan.joinToString { it.nombre }}")
+        plataforma.avisar(
+            Avisos.PERMISOS,
+            Permisos.titulo(faltan.first()),
+            if (enCarrera) "La oficina no ve dónde estás. Toca aquí para arreglarlo."
+            else "No te llegan carreras mientras tanto. Toca aquí para arreglarlo.",
         )
     }
 
@@ -350,6 +404,10 @@ class MotorDeTurno(private val anfitrion: AnfitrionDeTurno) : OyenteTiempoReal {
         latido = null
         vigiaDeFase?.cancel()
         vigiaDeFase = null
+        vigiaDePermisos?.cancel()
+        vigiaDePermisos = null
+        if (avisoPublicado != null) plataforma.quitarAviso(Avisos.PERMISOS)
+        avisoPublicado = null
         anfitrion.gps.detener()
         modoActual = null
         anfitrion.tiempoReal.desconectar()
@@ -370,6 +428,8 @@ class MotorDeTurno(private val anfitrion: AnfitrionDeTurno) : OyenteTiempoReal {
             // volver a primer plano lo reinicia) y que el conductor lo sepa.
             activo = false
             Diagnostico.turnoTerminado()
+            // El de permisos habla de un turno que ya no corre: se quita.
+            plataforma.quitarAviso(Avisos.PERMISOS)
             if (Prefs.token != null) Avisos.turnoInterrumpido()
         }
         // Siempre, pase lo que pase antes: el GPS no sobrevive al turno.

@@ -646,6 +646,7 @@ export class DispatchService {
       returning d.id, d.status
     `);
     for (const fila of result.rows) {
+      this.realtime.conductorCambio(fila.id);
       try {
         // Lo mismo que habría hecho la liberación normal: al suspendido se le
         // cierra el turno, y al que queda fuera de turno se le borra del mapa.
@@ -1303,6 +1304,7 @@ export class DispatchService {
     }
     const ride = await this.ridesService.byId(rideId);
     this.realtime.rideChanged(ride);
+    this.realtime.conductorCambio(driverId);
 
     this.logger.log({ rideId, driverId, actor: actor.name }, 'Carrera asignada');
     return ride;

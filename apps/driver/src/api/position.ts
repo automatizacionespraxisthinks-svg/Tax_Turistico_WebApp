@@ -1,4 +1,5 @@
 import { ApiError, api } from './client';
+import { marcarGps } from './gps-estado';
 
 /**
  * Reporte de posición (§6, §9.2).
@@ -190,11 +191,15 @@ export function watchPosition(options: {
       (position) => {
         window.clearTimeout(seguro);
         pidiendo = false;
+        // También esta lectura dice que el GPS funciona.
+        marcarGps(true);
         report(position.coords.latitude, position.coords.longitude, position.coords.accuracy);
       },
-      () => {
+      (error) => {
         window.clearTimeout(seguro);
         pidiendo = false;
+        // Si el GPS se apagó y el vigilante se quedó callado, esto lo detecta.
+        if (error.code === error.POSITION_UNAVAILABLE || error.code === error.PERMISSION_DENIED) marcarGps(false);
       },
       { enableHighAccuracy: true, maximumAge: 10_000, timeout: 15_000 },
     );
@@ -202,9 +207,15 @@ export function watchPosition(options: {
 
   if ('geolocation' in navigator) {
     watchId = navigator.geolocation.watchPosition(
-      (position) =>
-        report(position.coords.latitude, position.coords.longitude, position.coords.accuracy),
+      (position) => {
+        marcarGps(true);
+        report(position.coords.latitude, position.coords.longitude, position.coords.accuracy);
+      },
       (error) => {
+        // La pantalla de permisos se entera de que el GPS se apagó.
+        // Con el permiso dado, «sin permiso» es la localización del teléfono
+        // apagada (iPhone). La pantalla de permisos decide cuál de los dos es.
+        if (error.code === error.POSITION_UNAVAILABLE || error.code === error.PERMISSION_DENIED) marcarGps(false);
         options.onError?.(
           error.code === error.PERMISSION_DENIED
             ? 'Sin permiso de ubicación: la oficina no puede ofrecerte carreras.'

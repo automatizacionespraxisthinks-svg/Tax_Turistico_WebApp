@@ -107,12 +107,17 @@ class SinSenal(causa: Throwable? = null) : Exception("Sin señal", causa)
 /**
  * Un permiso o ajuste del teléfono. `detalle` dice para qué sirve y `accion`
  * es el texto de su botón. `arreglar` nulo: se resuelve pidiendo los permisos.
+ *
+ * `enTurno` (01/12/2026): sin él no llegan carreras —ubicación, GPS,
+ * notificaciones—. Si se apaga con el turno abierto, el turno se pone en
+ * pausa y se le avisa al conductor aunque la app esté cerrada.
  */
 class Requisito(
     val nombre: String,
     val listo: Boolean,
     val detalle: String? = null,
     val accion: String = "Permitir",
+    val enTurno: Boolean = false,
     val arreglar: (() -> Unit)? = null,
 )
 
@@ -124,6 +129,8 @@ object Avisos {
     const val CAMBIO_DE_DIRECCION = 5
     /** Un aviso de la oficina por el socket, como «tu turno está por cerrarse» (30/11/2026). */
     const val DE_LA_OFICINA = 6
+    /** Se apagó el GPS o se quitó un permiso con el turno abierto (01/12/2026). */
+    const val PERMISOS = 7
 
     fun turnoInterrumpido() = plataforma.avisar(
         INTERRUMPIDO,
@@ -135,6 +142,8 @@ object Avisos {
     fun quitar() {
         plataforma.quitarAviso(INTERRUMPIDO)
         plataforma.quitarAviso(SIN_GPS)
+        // Con la app en pantalla lo dice la pantalla de permisos.
+        plataforma.quitarAviso(PERMISOS)
     }
 }
 

@@ -31,7 +31,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,8 +46,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
@@ -111,10 +108,9 @@ fun PantallaFueraDeTurno(sesion: EstadoSesion, alAbrir: () -> Unit) {
     var placa by remember { mutableStateOf(Prefs.placa.orEmpty()) }
     var error by remember { mutableStateOf<String?>(null) }
     var enviando by remember { mutableStateOf(false) }
-    var refresco by remember { mutableIntStateOf(0) }
-    val pedirPermisos = rememberPedirPermisos { refresco++ }
-    // Al volver de Ajustes, el chequeo muestra lo que se acaba de conceder.
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refresco++ }
+    // Los permisos ya están: si falta alguno, esta pantalla ni se muestra
+    // (la tapa `PantallaPermisos`). Esto queda por si se pierde uno justo al tocar.
+    val pedirPermisos = rememberPedirPermisos { }
     // Una versión que ya no se entiende con la oficina no abre turno.
     val versionNueva by Actualizacion.flujo.collectAsState()
     val hayQueActualizar = versionNueva?.obligatoria == true
@@ -123,7 +119,6 @@ fun PantallaFueraDeTurno(sesion: EstadoSesion, alAbrir: () -> Unit) {
         Text("Fuera de turno", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Marca.tinta)
         Text("Abre el turno para empezar a recibir carreras.", color = Marca.apagado, fontSize = 18.sp)
 
-        Chequeo(refresco, alPedirPermisos = pedirPermisos)
 
         PlacasPermitidas(elegida = placa, alElegir = { placa = it })
         OutlinedTextField(
@@ -221,10 +216,6 @@ fun PantallaEnTurno(sesion: EstadoSesion, alCerrar: () -> Unit) {
     var enviando by remember { mutableStateOf(false) }
     var cambiandoCarro by remember { mutableStateOf(false) }
     var placaNueva by remember { mutableStateOf("") }
-    var refresco by remember { mutableIntStateOf(0) }
-    val pedirPermisos = rememberPedirPermisos { refresco++ }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refresco++ }
-
     fun hacer(accion: suspend () -> String?) {
         enviando = true
         error = null
@@ -253,8 +244,6 @@ fun PantallaEnTurno(sesion: EstadoSesion, alCerrar: () -> Unit) {
         }
 
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Chequeo(refresco, alPedirPermisos = pedirPermisos)
-
             Tarjeta {
                 Dato("Carreras de hoy", "${sesion.carrerasHoy}")
                 Dato("Vehículo", sesion.placa ?: "—")
