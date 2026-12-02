@@ -81,6 +81,36 @@ export class OutboxService {
     );
   }
 
+  /**
+   * Encola de nuevo lo que el barrido encontró pendiente (02/12/2026).
+   *
+   * BullMQ ignora en silencio un `add` cuyo id ya existe. Los intentos que
+   * fallaron antes del 30/11/2026 quedaron guardados en Redis como «failed»
+   * con el id del evento, así que el barrido los volvía a encolar cada 30 s
+   * sin que pasara nada: 7 avisos de líneas de WhatsApp se quedaron
+   * pendientes para siempre. Si el trabajo viejo ya terminó (falló o se
+   * completó), se quita antes de encolar. Uno en espera o en curso se deja:
+   * ese sí se va a entregar.
+   */
+  async reencolar(eventIds: string[]): Promise<void> {
+    await Promise.all(
+      eventIds.map(async (eventId) => {
+        try {
+          const viejo = await this.queue.getJob(eventId);
+          if (viejo) {
+            const estado = await viejo.getState();
+            if (estado === 'failed' || estado === 'completed') await viejo.remove();
+          }
+        } catch (error) {
+          // Si no se pudo limpiar, se intenta encolar igual: en el peor caso
+          // queda como antes, y el próximo barrido lo vuelve a intentar.
+          this.logger.warn({ eventId, err: error instanceof Error ? error.message : String(error) }, 'No se pudo limpiar el trabajo viejo');
+        }
+      }),
+    );
+    await this.notify(eventIds);
+  }
+
   /* ------------------------------------------------------- estado del relay */
 
   async markDelivered(eventId: string): Promise<void> {

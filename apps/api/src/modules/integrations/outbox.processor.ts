@@ -55,7 +55,7 @@ export class OutboxProcessor extends WorkerHost {
     const due = await this.outbox.claimDue(50);
     if (due.length === 0) return;
     this.logger.debug({ count: due.length }, 'Reencolando eventos pendientes');
-    await this.outbox.notify(due);
+    await this.outbox.reencolar(due);
   }
 
   private async deliver(eventId: string): Promise<void> {
