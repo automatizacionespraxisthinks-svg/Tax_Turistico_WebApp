@@ -208,7 +208,7 @@ export class RidesService {
      * La referencia también cuenta, porque es donde el cliente suele nombrar
      * el lugar.
      */
-    type Hallazgo = { point: Point; source: 'catalogo' | 'geocodificada'; direccion: string };
+    type Hallazgo = { point: Point; source: 'catalogo' | 'geocodificada'; direccion: string; aproximada?: boolean };
     // Para el registro: por qué Google no la ubicó, si no la ubicó.
     let motivoDeGoogle: MotivoGeocodificacion | undefined;
     const delCatalogo = async (): Promise<Hallazgo | null> => {
@@ -219,21 +219,36 @@ export class RidesService {
     const delGeocodificador = async (): Promise<Hallazgo | null> => {
       const { resuelta: hallada, motivo } = await this.geocoding.resolverConMotivo(input.pickup.text);
       motivoDeGoogle = motivo;
-      return hallada ? { point: hallada.point, source: 'geocodificada', direccion: hallada.formatted } : null;
+      return hallada
+        ? { point: hallada.point, source: 'geocodificada', direccion: hallada.formatted, aproximada: Boolean(hallada.aproximada) }
+        : null;
     };
 
     if (!point) {
       const ayudas = tieneNomenclatura(input.pickup.text)
         ? [delGeocodificador, delCatalogo]
         : [delCatalogo, delGeocodificador];
+      /*
+       * Una esquina aproximada (02/12/2026) no le gana a un sitio exacto del
+       * catálogo: «Cra 22 # 25-14, frente al Hotel X» va al hotel si está en
+       * el catálogo, y a la esquina solo si no.
+       */
+      let respaldo: Hallazgo | null = null;
       for (const ayuda of ayudas) {
         const hallazgo = await ayuda();
+        if (hallazgo?.aproximada) {
+          respaldo ??= hallazgo;
+          continue;
+        }
         if (hallazgo) {
-          point = hallazgo.point;
-          pickupSource = hallazgo.source;
-          direccionResuelta = hallazgo.direccion;
+          respaldo = hallazgo;
           break;
         }
+      }
+      if (respaldo) {
+        point = respaldo.point;
+        pickupSource = respaldo.source;
+        direccionResuelta = respaldo.direccion;
       }
     }
 
@@ -1310,13 +1325,20 @@ export class RidesService {
     };
     const deGoogle = async () => {
       const { resuelta } = await this.geocoding.resolverConMotivo(texto);
-      return resuelta ? { point: resuelta.point, source: 'geocodificada' as const } : null;
+      return resuelta ? { point: resuelta.point, source: 'geocodificada' as const, aproximada: Boolean(resuelta.aproximada) } : null;
     };
+    // Como al crear la carrera: una esquina aproximada no le gana a un sitio
+    // exacto del catálogo; queda de respaldo por si el catálogo no lo conoce.
+    let respaldo: { point: Point; source: 'catalogo' | 'geocodificada' } | null = null;
     for (const ayuda of tieneNomenclatura(texto) ? [deGoogle, delCatalogo] : [delCatalogo, deGoogle]) {
       const hallado = await ayuda();
-      if (hallado) return hallado;
+      if (hallado && 'aproximada' in hallado && hallado.aproximada) {
+        respaldo ??= { point: hallado.point, source: hallado.source };
+        continue;
+      }
+      if (hallado) return { point: hallado.point, source: hallado.source };
     }
-    return null;
+    return respaldo;
   }
 
   /* ------------------------------------------------- medio de pago */

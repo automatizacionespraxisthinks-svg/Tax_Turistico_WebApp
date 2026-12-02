@@ -43,8 +43,8 @@ export interface ViaLeida {
 
 export interface DireccionLeida {
   via: ViaLeida;
-  /** La vía que cruza, el «14» de «# 14-20». */
-  cruce?: { numero: number; letra?: string };
+  /** La vía que cruza, el «14» de «# 14-20». `bis`: «# 17 bis-15». */
+  cruce?: { numero: number; letra?: string; bis?: boolean };
   /** El número de la puerta, el «20» de «# 14-20». */
   puerta?: number;
   /** La otra vía de una esquina: «calle 12 con carrera 10». */
@@ -182,13 +182,13 @@ export function leerDireccion(texto: string): DireccionLeida | null {
    * 14-20», «cra 11-14-20». Si el texto trae además una esquina, manda esta.
    */
   const placa = new RegExp(
-    `\\b${VIA}\\s*(?:#|-)?\\s*(\\d{1,3})(?!\\d)(?:\\s*([a-h])(?![a-z]))?(?:\\s*bis\\b)?\\s*(?:-|\\s)\\s*(\\d{1,4})(?!\\d)(?:\\s+(sur|este)(?=\\s*(?:$|[,.;])))?`,
+    `\\b${VIA}\\s*(?:#|-)?\\s*(\\d{1,3})(?!\\d)(?:\\s*([a-h])(?![a-z]))?(?:\\s*(bis)\\b)?\\s*(?:-|\\s)\\s*(\\d{1,4})(?!\\d)(?:\\s+(sur|este)(?=\\s*(?:$|[,.;])))?`,
   ).exec(t);
   if (placa) {
     const via = viaDe(placa, 1);
-    if (!via.cardinal && placa[10]) via.cardinal = placa[10] as ViaLeida['cardinal'];
-    const cruce = { numero: Number(placa[7]), ...(placa[8] ? { letra: placa[8] } : {}) };
-    const puerta = Number(placa[9]);
+    if (!via.cardinal && placa[11]) via.cardinal = placa[11] as ViaLeida['cardinal'];
+    const cruce = { numero: Number(placa[7]), ...(placa[8] ? { letra: placa[8] } : {}), ...(placa[9] ? { bis: true } : {}) };
+    const puerta = Number(placa[10]);
     return {
       via,
       cruce,
@@ -220,6 +220,53 @@ export function leerDireccion(texto: string): DireccionLeida | null {
     if (tipo) return esquinaDe(via, { tipo, numero: Number(conNumero[7]), ...(conNumero[8] ? { letra: conNumero[8] } : {}) });
   }
   return null;
+}
+
+/**
+ * La esquina de la cuadra de una dirección con puerta (02/12/2026): en
+ * «Calle 19A # 17B-15» la casa está sobre la Calle 19A, a 15 m de la
+ * Carrera 17B. Cuando Google no tiene la puerta —en Paipa casi nunca—, sí
+ * suele tener ese cruce, y el punto queda en la cuadra correcta. Null si no
+ * hay cruce o si no se sabe qué tipo de vía cruza (diagonal, transversal).
+ */
+export function esquinaDeLaCuadra(leida: DireccionLeida): DireccionLeida | null {
+  if (!leida.cruce || leida.esquina) return null;
+  /*
+   * Con «sur»/«este» no se sabe a cuál de las dos vías le toca, y sin él
+   * Google daría la esquina del norte, a muchas cuadras. Con «bis» en el
+   * cruce, la esquina sería la de la cuadra de al lado. Mejor sin ubicar.
+   */
+  if (leida.via.cardinal || leida.cruce.bis) return null;
+  const tipo = QUE_CRUZA[leida.via.tipo];
+  if (!tipo) return null;
+  const via = leida.via;
+  return esquinaDe(via, { tipo, numero: leida.cruce.numero, ...(leida.cruce.letra ? { letra: leida.cruce.letra } : {}) });
+}
+
+/**
+ * La esquina siguiente de la misma vía, hacia donde crecen los números de
+ * puerta (02/12/2026): en «Calle 19A # 17B-15» la casa está sobre la Calle
+ * 19A, a 15 m de la Carrera 17B, caminando hacia la Carrera 18. Con las dos
+ * esquinas se sabe hacia dónde va la cuadra y la casa se ubica dentro de
+ * ella. Se usa la vía entera siguiente (la 18, no la 17C): si entre medias hay
+ * otra con letra, la dirección es la misma porque la vía es recta. Mismos
+ * casos sin esquina que `esquinaDeLaCuadra`.
+ */
+export function esquinaSiguienteDeLaCuadra(leida: DireccionLeida): DireccionLeida | null {
+  const primera = esquinaDeLaCuadra(leida);
+  if (!primera?.esquina || !leida.cruce) return null;
+  return esquinaDe(leida.via, { tipo: primera.esquina.tipo, numero: leida.cruce.numero + 1 });
+}
+
+/**
+ * Una esquina escrita con «&» («calle 19a & carrera 17b»), como Google
+ * documenta un cruce. El geocodificador la pregunta primero con «con» (así la
+ * encontró el Google de producción) y con «&» si así no aparece; esta forma
+ * es además la clave de la caché. Lo demás va tal cual.
+ */
+export function consultaParaGoogle(consulta: string): string {
+  const leida = leerDireccion(consulta);
+  return leida?.esquina ? `${textoDeVia(leida.via)} & ${textoDeVia(leida.esquina)}` : consulta;
 }
 
 /** La primera vía que nombra un texto, aunque no traiga número de puerta: «Cra. 11A» → carrera 11 A. */

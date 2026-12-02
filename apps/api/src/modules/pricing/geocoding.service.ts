@@ -2,6 +2,9 @@ import { Inject, Injectable, Logger, type OnModuleInit } from '@nestjs/common';
 import type Redis from 'ioredis';
 import {
   ZONA_HORARIA_LOCAL,
+  consultaParaGoogle,
+  esquinaDeLaCuadra,
+  esquinaSiguienteDeLaCuadra,
   haversineKm,
   leerDireccion,
   leerVia,
@@ -22,6 +25,11 @@ export interface DireccionResuelta {
   formatted: string;
   /** `true` cuando acertó el portal exacto; `false` si se quedó en la calle. */
   exacta: boolean;
+  /**
+   * Si no está en la puerta exacta (02/12/2026): `cuadra`, calculada dentro
+   * de su cuadra con el número de puerta; `esquina`, en la esquina de la cuadra.
+   */
+  aproximada?: 'esquina' | 'cuadra';
 }
 
 /**
@@ -331,7 +339,7 @@ export class GeocodingService implements OnModuleInit {
         break;
       case 'google':
         this.logger.log(
-          { ...datos, formatted: r.resuelta?.formatted, exacta: r.resuelta?.exacta },
+          { ...datos, formatted: r.resuelta?.formatted, exacta: r.resuelta?.exacta, ...(r.resuelta?.aproximada ? { aproximada: r.resuelta.aproximada } : {}) },
           'Dirección ubicada con Google',
         );
         break;
@@ -541,14 +549,78 @@ export class GeocodingService implements OnModuleInit {
      * «coincidencia parcial». Si no trae nomenclatura completa (un sitio
      * con nombre, una vereda), va el texto con las abreviaturas resueltas.
      */
-    const consulta = leerDireccion(direccion)?.nucleo ?? normalizarDireccion(direccion);
+    const leida = leerDireccion(direccion);
+    const consulta = leida?.nucleo ?? normalizarDireccion(direccion);
     if (consulta.length < 4) return { resuelta: null, motivo: 'corta' };
     if (!this.env.GOOGLE_GEOCODING_API_KEY) return { resuelta: null, motivo: 'sin_clave' };
 
-    const enCache = await this.leerDeCache(consulta);
+    const r = await this.consultarConCache(consulta);
+    if (r.resuelta) return r;
+
+    /*
+     * La puerta no apareció (02/12/2026): en Paipa Google casi nunca tiene
+     * el número de la casa, y la carrera quedaba «sin ubicar» y se buscaba
+     * taxi desde el centro. Se pregunta por la esquina de la cuadra: el
+     * punto queda a pocos metros de la casa y el conductor termina de llegar
+     * leyendo la dirección. Solo si Google contestó (no si falló o no hay
+     * clave), y la esquina pasa por las mismas comprobaciones que cualquier
+     * dirección: las dos vías tienen que ser las pedidas y el punto, de Paipa.
+     */
+    const googleContesto = r.motivo === 'sin_resultado' || r.motivo === 'descartada' || r.motivo === 'cache';
+    const esquina = googleContesto && leida ? esquinaDeLaCuadra(leida) : null;
+    if (!esquina) return r;
+    const e = await this.consultarConCache(esquina.nucleo);
+    // Si la esquina fue a Google, eso es lo que cuenta (aunque la puerta viniera de la caché).
+    if (!e.resuelta) return r.motivo === 'cache' && e.motivo !== 'cache' ? e : r;
+
+    /*
+     * Más cerca de la puerta (02/12/2026): con la esquina siguiente de la
+     * misma vía se sabe hacia dónde crecen los números, y la casa queda a
+     * «puerta» metros de la primera esquina sobre esa línea —el «15» de
+     * «# 17B-15» son, en la nomenclatura colombiana, los metros desde la
+     * esquina—. Si Google no tiene la siguiente, o queda a una distancia que
+     * no es la de una cuadra, se queda en la esquina.
+     */
+    const siguiente = esquinaSiguienteDeLaCuadra(leida!);
+    if (siguiente && leida!.puerta !== undefined) {
+      const s = await this.consultarConCache(siguiente.nucleo);
+      const punto = s.resuelta ? puntoSobreLaCuadra(e.resuelta.point, s.resuelta.point, leida!.puerta) : null;
+      if (punto) {
+        const todoDeCache = r.motivo === 'cache' && e.motivo === 'cache' && s.motivo === 'cache';
+        return {
+          resuelta: { ...e.resuelta, point: punto, exacta: false, aproximada: 'cuadra' },
+          motivo: todoDeCache ? 'cache' : 'google',
+          detalle: `a ${leida!.puerta} m de ${esquina.nucleo}, hacia ${siguiente.nucleo}`,
+        };
+      }
+    }
+    return {
+      resuelta: { ...e.resuelta, exacta: false, aproximada: 'esquina' },
+      // Si alguna de las dos preguntas fue a Google, cuenta como consulta.
+      motivo: r.motivo === 'cache' && e.motivo === 'cache' ? 'cache' : 'google',
+      detalle: `esquina de la cuadra: ${esquina.nucleo}`,
+    };
+  }
+
+  /** Una consulta a Google con su caché (lo que contestó se recuerda un mes). */
+  private async consultarConCache(consulta: string): Promise<Respuesta> {
+    // La clave es lo que de verdad se le pregunta a Google: así una esquina
+    // que antes se preguntó con «con» y quedó un mes como «no existe» se
+    // vuelve a preguntar, ahora con «&».
+    const clave = consultaParaGoogle(consulta);
+    const enCache = await this.leerDeCache(clave);
     if (enCache !== undefined) return { resuelta: enCache, motivo: 'cache' };
 
-    const r = await this.preguntarAGoogle(consulta, 'direcciones');
+    /*
+     * Una esquina va primero como la escribe la gente («calle 19a con
+     * carrera 17b»): comprobado con el Google de producción el 02/12/2026,
+     * que la encontró. Si así no aparece, se prueba con «&», que es como
+     * Google documenta un cruce. Lo demás va tal cual.
+     */
+    let r = await this.preguntarAGoogle(consulta, 'direcciones', consulta);
+    if (clave !== consulta && !r.resuelta && (r.motivo === 'sin_resultado' || r.motivo === 'descartada')) {
+      r = await this.preguntarAGoogle(consulta, 'direcciones', clave);
+    }
 
     /*
      * Se guarda lo que Google contestó, también «no existe»: si una dirección
@@ -558,16 +630,17 @@ export class GeocodingService implements OnModuleInit {
      * clave se arreglara a los cinco minutos.
      */
     if (r.motivo === 'google' || r.motivo === 'sin_resultado' || r.motivo === 'descartada') {
-      await this.guardarEnCache(consulta, r.resuelta);
+      await this.guardarEnCache(clave, r.resuelta);
     }
     return r;
   }
 
-  private async preguntarAGoogle(consulta: string, para: 'direcciones' | 'pruebas'): Promise<Respuesta> {
+  /** `texto`: lo que se escribe a Google; por defecto, `consultaParaGoogle(consulta)`. */
+  private async preguntarAGoogle(consulta: string, para: 'direcciones' | 'pruebas', texto = consultaParaGoogle(consulta)): Promise<Respuesta> {
     const caja = this.zones.boundingBox();
 
     const url = new URL('https://maps.googleapis.com/maps/api/geocode/json');
-    url.searchParams.set('address', `${consulta}, ${MUNICIPIO}, Boyacá, Colombia`);
+    url.searchParams.set('address', `${texto}, ${MUNICIPIO}, Boyacá, Colombia`);
     url.searchParams.set('components', 'country:CO');
     url.searchParams.set('language', 'es');
     url.searchParams.set('region', 'co');
@@ -734,6 +807,17 @@ export class GeocodingService implements OnModuleInit {
     }
 
     const pedida = leerDireccion(consulta);
+    /*
+     * Una esquina: vale el cruce, o una puerta que Google diga con su
+     * dirección completa sobre una de las dos vías y con la otra como cruce
+     * (eso lo comprueba `diferenciaConLaPedida` más abajo). Lo que no se puede
+     * leer como dirección —un negocio, «Cl. 19a» a secas— puede estar a
+     * muchas cuadras de la esquina pedida, y no vale (02/12/2026).
+     */
+    if (pedida?.esquina && !tipos.includes('intersection') && !leerDireccion(candidato.formatted_address ?? '')?.cruce) {
+      this.logger.warn({ consulta, tipos }, 'El geocodificador no devolvió el cruce pedido');
+      return null;
+    }
     const viaPedida = pedida?.via ?? leerVia(consulta);
     const ruta = candidato.address_components?.find((c) => c.types?.includes('route'));
     const hallada = ruta ? (leerVia(ruta.long_name ?? '') ?? leerVia(ruta.short_name ?? '')) : null;
@@ -796,6 +880,22 @@ export class GeocodingService implements OnModuleInit {
       // Igual: no guardar en caché solo cuesta una consulta más.
     }
   }
+}
+
+/**
+ * El punto a `metros` de la esquina `desde`, sobre la línea hacia la
+ * esquina `hacia` (02/12/2026). Null si las dos esquinas no están a la
+ * distancia de una cuadra (entre 30 y 200 m): o son la misma esquina, o
+ * Google dio algo que no es la cuadra siguiente. También con un número de
+ * puerta de más de 200 m (veredas): ahí la cuadra no es recta ni corta, y
+ * es más seguro quedarse en la esquina. No pasa de la segunda esquina.
+ */
+export function puntoSobreLaCuadra(desde: Point, hacia: Point, metros: number): Point | null {
+  const distanciaM = haversineKm(desde, hacia) * 1000;
+  if (!Number.isFinite(distanciaM) || distanciaM < 30 || distanciaM > 200) return null;
+  if (!Number.isFinite(metros) || metros < 0 || metros > 200) return null;
+  const f = Math.min(metros, distanciaM) / distanciaM;
+  return { lat: desde.lat + (hacia.lat - desde.lat) * f, lng: desde.lng + (hacia.lng - desde.lng) * f };
 }
 
 /**

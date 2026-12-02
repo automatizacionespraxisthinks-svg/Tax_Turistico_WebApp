@@ -9,6 +9,9 @@ export * from './domain/labels';
 export * from './domain/informes';
 export * from './domain/lugares';
 export {
+  consultaParaGoogle,
+  esquinaDeLaCuadra,
+  esquinaSiguienteDeLaCuadra,
   leerDireccion,
   leerVia,
   mismaVia,
